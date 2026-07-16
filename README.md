@@ -4,6 +4,28 @@ This repository documents the learning, design and evolution of an ongoing local
 
 Find the [current stable server config here.](systemd/llama-server.service)
 
+## Switchable model units
+
+The primary service is **Qwen3.6 27B MTP** ([systemd/llama-server.service](systemd/llama-server.service)). Alternate models run on the same port (8080) via separate units:
+
+| Model | Unit | Start / stop |
+|---|---|---|
+| Gemma 4 31B QAT MTP | [llama-server-gemma4-qat-mtp.service](systemd/llama-server-gemma4-qat-mtp.service) | `scripts/start-gemma4-qat.sh` / `scripts/stop-gemma4-qat.sh` |
+| Qwen3.6 27B Heretic NEO-CODE Q4_K_M | [llama-server-heretic-neo-code.service](systemd/llama-server-heretic-neo-code.service) | `scripts/start-heretic-neo-code.sh` / `scripts/stop-heretic-neo-code.sh` |
+
+**Heretic NEO-CODE** (DavidAU uncensored finetune, NEO-CODE Di-IMatrix MAX quant):
+
+```bash
+# Download (~17 GB, one-time)
+bash scripts/download-heretic-neo-code.sh
+
+# Start (stops primary MTP, serves on :8080)
+bash scripts/start-heretic-neo-code.sh
+
+# Stop and restore primary MTP
+bash scripts/stop-heretic-neo-code.sh
+```
+
 ## Hardware
 
 **NVIDIA RTX 3090** (upgraded from RTX 2060)

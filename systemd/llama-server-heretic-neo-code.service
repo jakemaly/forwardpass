@@ -1,0 +1,48 @@
+[Unit]
+Description=Llama Server Service (Qwen3.6-27B Heretic NEO-CODE Q4_K_M - Native llama.cpp)
+After=network.target
+
+[Service]
+User=hermes
+WorkingDirectory=/home/hermes/llama
+
+Environment="GGML_CUDA_GRAPH_OPT=0"
+Environment="LD_LIBRARY_PATH=/home/hermes/llama/llama.cpp/build/bin"
+
+# Heretic NEO-CODE profile (port 8080):
+#   DavidAU Qwen3.6-27B Heretic Uncensored NEO-CODE Di-IMatrix MAX Q4_K_M.
+#   No MTP speculative decoding (non-MTP GGUF).
+#   200K context, q4_0 K/V cache, native GGUF jinja template, reasoning off.
+#   Sampling: thinking/coding defaults from model card (temp 0.6).
+ExecStart=/home/hermes/llama/llama.cpp/build/bin/llama-server \
+  --host 0.0.0.0 \
+  --port 8080 \
+  -m /home/hermes/llama/models/heretic-neo-code-q4km/Qwen3.6-27B-NEO-CODE-HERE-2T-OT-Q4_K_M.gguf \
+  -c 200000 \
+  -b 4096 \
+  -ub 1024 \
+  -ngl 99 \
+  -fa on \
+  --cache-type-k q4_0 \
+  --cache-type-v q4_0 \
+  -np 1 \
+  --jinja \
+  --reasoning off \
+  --reasoning-format deepseek \
+  --temp 0.6 \
+  --top-p 0.95 \
+  --top-k 20 \
+  --min-p 0.0 \
+  --repeat-penalty 1.0 \
+  --metrics \
+  --log-timestamps \
+  --log-prefix \
+  --log-colors off
+
+Restart=always
+RestartSec=5s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
