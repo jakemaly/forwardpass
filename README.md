@@ -1,5 +1,5 @@
 
-# We have inference at home
+# Jake's AI Lab
 This repository documents the learning, design and evolution of an ongoing local inference machine hosted in my bedroom. It will include write-ups on my notes and processes, sample code, configurations, and benchmarks.
 
 Find the [current stable server config here.](systemd/llama-server.service)
