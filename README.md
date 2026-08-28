@@ -6,12 +6,27 @@ Find the [current stable server config here.](systemd/llama-server.service)
 
 ## Switchable model units
 
-The primary service is **Qwen3.6 27B MTP** ([systemd/llama-server.service](systemd/llama-server.service)). Alternate models run on the same port (8080) via separate units:
+The primary service is **Qwen3.8 27B UD-Q4_K_XL** ([systemd/llama-server.service](systemd/llama-server.service), froggeric v22.3, medium reasoning). Alternate models run on the same port (8080) via separate units:
 
 | Model | Unit | Start / stop |
 |---|---|---|
+| Qwen3.6 27B MTP | [llama-server-qwen36-mtp.service](systemd/llama-server-qwen36-mtp.service) | `scripts/cutover-mtp.sh` |
 | Gemma 4 31B QAT MTP | [llama-server-gemma4-qat-mtp.service](systemd/llama-server-gemma4-qat-mtp.service) | `scripts/start-gemma4-qat.sh` / `scripts/stop-gemma4-qat.sh` |
 | Qwen3.6 27B Heretic NEO-CODE Q4_K_M | [llama-server-heretic-neo-code.service](systemd/llama-server-heretic-neo-code.service) | `scripts/start-heretic-neo-code.sh` / `scripts/stop-heretic-neo-code.sh` |
+
+**Qwen3.8-27B** (Unsloth UD-Q4_K_XL + [froggeric v22.3](https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates)):
+
+```bash
+# Download (~17.9 GB model + chat template, one-time)
+bash scripts/download-qwen38.sh
+# Refresh template only (e.g. froggeric bump):
+bash scripts/download-qwen38.sh --template-only
+
+# Start primary (stops alternates, serves on :8080)
+bash scripts/start-qwen38.sh
+```
+
+Agentic defaults: `--jinja` + froggeric template, `--spec-type draft-mtp --spec-draft-n-max 2 -np 1`, `reasoning_effort=medium`, thinking-mode sampling (`temp 0.6 / top_p 0.95`), q4_0 KV @ 180K. See [systemd/llama-server.service](systemd/llama-server.service).
 
 **Heretic NEO-CODE** (DavidAU uncensored finetune, NEO-CODE Di-IMatrix MAX quant):
 
@@ -19,10 +34,10 @@ The primary service is **Qwen3.6 27B MTP** ([systemd/llama-server.service](syste
 # Download (~17 GB, one-time)
 bash scripts/download-heretic-neo-code.sh
 
-# Start (stops primary MTP, serves on :8080)
+# Start (stops primary, serves on :8080)
 bash scripts/start-heretic-neo-code.sh
 
-# Stop and restore primary MTP
+# Stop and restore primary
 bash scripts/stop-heretic-neo-code.sh
 ```
 
@@ -38,7 +53,7 @@ bash scripts/stop-heretic-neo-code.sh
 
 ## Bottleneck 1: Really Big Model Weights
 
-Large language models are pretty large. Claude Fable 5 is estimated with a size of 6T. That's 6 trillion numbers, each representing one weight tuned to influence the model's behaviour. This project uses Qwen3.6 27B, so 27 billion weights.
+Large language models are pretty large. Claude Fable 5 is estimated with a size of 6T. That's 6 trillion numbers, each representing one weight tuned to influence the model's behaviour. This project uses Qwen3.8 27B, so 27 billion weights.
 
 Without quantization, typical models use 32-bit floating point (FP32) weights. FP32 demands 4 bytes of memory, which adds up quick. Let's see what happens if we use less precise numbers, aka quantization.
 
@@ -60,7 +75,7 @@ The [attention mechanism](https://arxiv.org/pdf/1706.03762) for LLMs uses past t
 
 Similarly to weights, KV vectors are very precise. Using a similar quantization strategy (FP32 -> INT4) as we used for the weights, we can avoid overflowing memory and actually run large context windows.
 
-> This setup serving Qwen3.6 27B can effectively run 262k context windows with q4_0. I experimented with TurboQuant, but Qwen + llama.cpp has great cache efficiency with simpler quantizations.
+> This setup serving Qwen3.8 27B can effectively run ~180k context windows with q4_0. I experimented with TurboQuant, but Qwen + llama.cpp has great cache efficiency with simpler quantizations.
 
 ## Bottleneck 3: Kinda Slow Generation Speeds
 

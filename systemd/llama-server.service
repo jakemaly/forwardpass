@@ -1,6 +1,5 @@
 [Unit]
-Description=Llama Server Service (Qwen3.6-27B MTP Q4_K_M - Native llama.cpp)
-Documentation=file:///home/hermes/club-3090/docs/mtp-native-profile.md
+Description=Llama Server Service (Qwen3.8-27B Dynamic UD-Q4_K_XL + froggeric v22.3)
 After=network.target
 
 [Service]
@@ -10,18 +9,22 @@ WorkingDirectory=/home/hermes/llama
 Environment="GGML_CUDA_GRAPH_OPT=0"
 Environment="LD_LIBRARY_PATH=/home/hermes/llama/llama.cpp/build/bin"
 
-# MTP Native Profile (port 8080):
-#   Qwen3.6-27B Unsloth MTP Q4_K_M with built-in draft-mtp speculative decoding.
-#   200K context (fills ~183K with headroom), q4_0 K/V cache.
-#   Native GGUF template, reasoning off.
-#   Simpler, more consistent than BeeLlama/DFlash - no complex drafter model needed.
+# Qwen3.8 stable long-ctx coding profile on 1× RTX 3090 (24 GB) — 2026-08-23
+#
+# Quant:   unsloth Dynamic UD-Q4_K_XL (refreshed HF build)
+# Template:froggeric v22.3 (--jinja mandatory)
+# Ctx:     180K @ q4_0 KV, -ub 512 (activation headroom for long agent prefills)
+# Spec:    draft-mtp n=2, -np 1 (single-stream; n-max 2 is the 24GB sweet spot)
+# Think:   on + reasoning_effort=medium + budget 8192 (avoids xhigh binges)
+# Sample:  precise-coding thinking defaults (temp 0.6 / top_p 0.95 / presence 0)
 ExecStart=/home/hermes/llama/llama.cpp/build/bin/llama-server \
   --host 0.0.0.0 \
   --port 8080 \
-  -m /home/hermes/llama/models/unsloth-mtp-q4km/Qwen3.6-27B-Q4_K_M.gguf \
-  -c 200000 \
-  -b 4096 \
-  -ub 1024 \
+  -m /home/hermes/llama/models/qwen38-27b-ud-q4kxl/Qwen3.8-27B-UD-Q4_K_XL.gguf \
+  --no-mmproj \
+  -c 180224 \
+  -b 2048 \
+  -ub 512 \
   -ngl 99 \
   -fa on \
   --cache-type-k q4_0 \
@@ -29,9 +32,14 @@ ExecStart=/home/hermes/llama/llama.cpp/build/bin/llama-server \
   -np 1 \
   --spec-type draft-mtp \
   --spec-draft-n-max 2 \
+  --spec-draft-type-k q4_0 \
+  --spec-draft-type-v q4_0 \
   --jinja \
-  --reasoning off \
+  --chat-template-file /home/hermes/llama/templates/qwen-fixed-chat-template.jinja \
+  --chat-template-kwargs '{"preserve_thinking":true,"reasoning_effort":"medium"}' \
+  --reasoning on \
   --reasoning-format deepseek \
+  --reasoning-budget 8192 \
   --temp 0.6 \
   --top-p 0.95 \
   --top-k 20 \

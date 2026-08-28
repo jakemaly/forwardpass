@@ -26,6 +26,9 @@ fi
 
 # 3. Stop any existing service on port 8080
 sudo systemctl stop llama-server.service 2>/dev/null || true
+sudo systemctl stop llama-server-heretic-neo-code.service 2>/dev/null || true
+sudo systemctl stop llama-server-qwen36-mtp.service 2>/dev/null || true
+sudo systemctl stop llama-server-qwen38.service 2>/dev/null || true
 
 # 4. Install the unit
 sudo cp "${UNIT_SRC}" "${UNIT_DST}"

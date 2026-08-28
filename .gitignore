@@ -1,5 +1,6 @@
 models/gemma-4-31b-qat-mtp/
 models/heretic-neo-code-q4km/
+models/qwen38-27b-ud-q4kxl/
 models/Qwen3.6-27B-Q4_K_M.gguf
 models/heretic/
 models/precision/
@@ -7,4 +8,5 @@ models/unsloth-mtp-q4km/
 beellama.cpp/
 scratch/
 logs/
+templates/.cache/
 
