@@ -1,0 +1,10 @@
+#!/bin/bash
+set -euo pipefail
+cd ~/inference/models/muse
+export HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=120
+rev=2dd5a0f81302c37277e463196ef0f0fe71d331ee
+repo=unsloth/Muse-Glimmer-1.5-30B-GGUF
+hf download mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF Muse-Glimmer-1.5-30B-abliterated-INT4-Q4_K.gguf --revision 765cb7ae2727d12af19b7b1ab97ff3bab1cf8e64 --local-dir .
+hf download "$repo" dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --revision "$rev" --local-dir .
+hf download "$repo" mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --revision "$rev" --local-dir vision
+sha256sum -c SHA256SUMS

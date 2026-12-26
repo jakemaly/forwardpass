@@ -1,0 +1,10 @@
+{"label": "mini", "task": "cattrs-partial-structuring-recovery", "reward": 1, "partial": 1.0, "f2p": "69/69", "p2p": "7/7", "agent_s": 816}
+{"label": "mini", "task": "ofetch-per-origin-circuit-breaker", "reward": 1, "partial": 1.0, "f2p": "47/47", "p2p": "13/13", "agent_s": 524}
+{"label": "mini", "task": "wasmi-trap-coredumps", "reward": 1, "partial": 1.0, "f2p": "22/22", "p2p": "58/58", "agent_s": 2401}
+{"label": "mini", "task": "kgateway-consistent-hash-policy", "reward": 1, "partial": 1.0, "f2p": "2/2", "p2p": "214/214", "agent_s": 910}
+{"label": "mini", "task": "prometheus-transactional-reload-status", "reward": 1, "partial": 1.0, "f2p": "15/15", "p2p": "82/82", "agent_s": 779}
+{"label": "mini", "task": "koota-deferred-mutation-buffer", "reward": 1, "partial": 1.0, "f2p": "71/71", "p2p": "128/128", "agent_s": 1773}
+{"label": "mini", "task": "claude-code-by-agents-recursive-delegation", "reward": 0, "partial": 0.842, "f2p": "1/7", "p2p": "31/31", "agent_s": 437}
+{"label": "mini", "task": "katex-multicolumn-array-spans", "reward": 0, "partial": 0.997, "f2p": "92/94", "p2p": "599/599", "agent_s": 1273}
+{"label": "mini", "task": "ytt-jsonpath-query-api", "reward": 1, "partial": 1.0, "f2p": "103/103", "p2p": "1/1", "agent_s": 682}
+{"label": "mini", "task": "textual-richlog-follow-state", "reward": 0, "partial": 0.962, "f2p": "19/20", "p2p": "6/6", "agent_s": 1528}

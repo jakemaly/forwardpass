@@ -1,0 +1,20 @@
+task           old     new     x  edit_ok
+math         180.6   201.2  1.11  [None, None, None]
+sql          224.7   331.9  1.48  [None, None, None]
+explain      116.6   131.3  1.13  [None, None, None]
+debug         81.9   147.7  1.80  [None, None, None]
+plan          74.4   101.1  1.36  [None, None, None]
+extract      141.7   247.2  1.74  [None, None, None]
+code         126.9   238.1  1.88  [None, None, None]
+summary      135.6   245.4  1.81  [None, None, None]
+sample        77.4    98.1  1.27  [None, None, None]
+edit         203.8   351.2  1.72  [True, True, True]
+code-t1       96.8   156.7  1.62  [None, None, None]
+sql-t1       172.0   269.5  1.57  [None, None, None]
+edit-t1      204.6   183.8  0.90  [None, None, None]
+long         112.4   194.9  1.73  [None, None, None]
+long-t1      112.4   169.3  1.51  [None, None, None]
+prose        107.7   124.4  1.16  [None, None, None]
+muse08 median 121.8 aggregate 112.1 ge200 3 / 16
+muse083 median 189.4 aggregate 156.9 ge200 7 / 16
+median ratio 1.54

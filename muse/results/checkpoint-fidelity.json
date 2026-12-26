@@ -1,0 +1,6 @@
+{
+  "tool_name_positions_broken_llama_cpp": {"stock-q4_k_m": "0/40", "meta-qat-int4": "1/40 (first call)", "heretic-q4_k_m": "4/25", "heretic-q6_k": "4/19", "mrfakename-qat-int4": "0/40", "unbound-qat-int4": "3/40 (first calls)"},
+  "leaked_calls_same_request_seppia": {"heretic-q4_k_m": "6/8", "mrfakename-qat-int4": "0/16"},
+  "mean_kl_to_parent": {"heretic-q4_k_m": 0.811, "mrfakename-qat-int4": 0.461, "unbound-qat-int4": 0.562},
+  "refusals_of_8": {"stock": 3, "heretic": 0, "mrfakename": 0, "unbound": 0}
+}

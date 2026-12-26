@@ -1,12 +1,24 @@
-
 # Jake's AI Lab
 This repository documents the learning, design and evolution of an ongoing local inference machine hosted in my bedroom. It will include write-ups on my notes and processes, sample code, configurations, and benchmarks.
 
-Find the [current stable server config here.](systemd/llama-server.service)
+## Now: Muse Glimmer 1.5 30B on one RTX 3090
 
-## Switchable model units
+An abliterated INT4 build of Muse Glimmer 1.5 30B, served by a patched [Seppia](https://github.com/sfumato-ai/seppia) 0.8.3 with a DFlash2 drafter. **[Full write-up](docs/muse-glimmer.md)** · [files](muse/)
 
-The primary service is **Qwen3.8 27B UD-Q4_K_XL** ([systemd/llama-server.service](systemd/llama-server.service), froggeric v22.3, medium reasoning). Alternate models run on the same port (8080) via separate units:
+| Measure | Result |
+|---|---|
+| Decode, 16-task suite, single request | 189 tok/s median (121.8 on Seppia 0.8.0) |
+| Cold prefill, 3K to 73K tokens | about 1,300 to 1,600 tok/s |
+| Decode during real agent work | 86 tok/s average |
+| Context | 131,072 tokens, 3 batch slots |
+| Raw FP16 matrix throughput, GPU unlock | 72 to 128 TFLOP/s at 300 W |
+| DeepSWE v1.1, OpenCode, one attempt | 60/113 (53.1%), 54/113 with corrected graders |
+
+The sections below explain the basics. Their examples come from the earlier Qwen and Gemma setups, whose [units](systemd/) and [scripts](scripts/) are still here.
+
+## Switchable model units (previous llama.cpp setup)
+
+The primary llama.cpp service was **Qwen3.8 27B UD-Q4_K_XL** ([systemd/llama-server.service](systemd/llama-server.service), froggeric v22.3, medium reasoning). Alternate models run on the same port (8080) via separate units:
 
 | Model | Unit | Start / stop |
 |---|---|---|
@@ -53,7 +65,7 @@ bash scripts/stop-heretic-neo-code.sh
 
 ## Bottleneck 1: Really Big Model Weights
 
-Large language models are pretty large. Claude Fable 5 is estimated with a size of 6T. That's 6 trillion numbers, each representing one weight tuned to influence the model's behaviour. This project uses Qwen3.8 27B, so 27 billion weights.
+Large language models are pretty large. Claude Fable 5 is estimated with a size of 6T. That's 6 trillion numbers, each representing one weight tuned to influence the model's behaviour. This project now uses Muse Glimmer 1.5, with about 30 billion weights.
 
 Without quantization, typical models use 32-bit floating point (FP32) weights. FP32 demands 4 bytes of memory, which adds up quick. Let's see what happens if we use less precise numbers, aka quantization.
 

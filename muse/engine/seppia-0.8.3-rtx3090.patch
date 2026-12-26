@@ -1,0 +1,1523 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2f2e16b..2f91644 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -517,6 +517,7 @@ if(SEPPIA_ENABLE_CUDA)
+     src/kernels/dense/s8tc.cu
+     src/kernels/dense/s8tc_fused.cu
+     src/kernels/dense/s8tc_repack.cu
++    src/kernels/dense/s8tc_rowtile.cu
+     src/kernels/dense/s8tc_tiled.cu
+     src/kernels/dense/s8tc_topk_stage1.cu
+     src/kernels/dense/s8tc_topk_wide.cu
+@@ -560,6 +561,7 @@ if(SEPPIA_ENABLE_CUDA)
+ 
+   seppia_static_library(seppia_kernels_head
+     src/kernels/head/bitmask.cu
++    src/kernels/head/dense_topk.cu
+     src/kernels/head/penalties.cu
+     src/kernels/head/pruned_unembed.cu
+     src/kernels/head/radix.cu
+diff --git a/include/seppia/draft.h b/include/seppia/draft.h
+index 6b48025..d0a8215 100644
+--- a/include/seppia/draft.h
++++ b/include/seppia/draft.h
+@@ -282,6 +282,11 @@ class Drafter {
+                             Stream /*stream*/, std::size_t /*vram_floor_bytes*/ = 0) {}
+     virtual void reset_slot(int32_t /*slot_id*/, Stream /*stream*/) {}
+     virtual void retain_slot_prefix(int32_t /*slot_id*/, int /*prefix_tokens*/, Stream /*stream*/) {}
++    virtual void save_slot_context(int32_t /*slot_id*/, uint64_t /*prefix_key*/, Stream /*stream*/) {}
++    virtual bool restore_slot_context(int32_t /*slot_id*/, uint64_t /*prefix_key*/,
++                                      int /*prefix_tokens*/, Stream /*stream*/) {
++        return false;
++    }
+     virtual void observe_slot(int32_t /*slot_id*/, int /*start_pos*/,
+                               std::span<const int32_t> /*tokens*/,
+                               const uint16_t* /*taps_bf16_dev*/ = nullptr,
+diff --git a/src/engine/loop.cpp b/src/engine/loop.cpp
+index f34b459..7b2fbc9 100644
+--- a/src/engine/loop.cpp
++++ b/src/engine/loop.cpp
+@@ -352,6 +352,13 @@ void Loop::reset_slot_and_drafter(int32_t slot_id) noexcept {
+     }
+ }
+ 
++void Loop::restore_drafter_prefix(int32_t slot_id, std::span<const int32_t> prefix,
++                                  std::span<const tier::ImageDigest> images) {
++    drafter_->observe_slot(slot_id, 0, prefix, nullptr, runtime_.stream());
++    (void)drafter_->restore_slot_context(slot_id, plan::drafter_prefix_key(prefix, images),
++                                         static_cast<int>(prefix.size()), runtime_.stream());
++}
++
+ void Loop::sync_slot_pages(int32_t slot_id) {
+     const std::vector<int32_t> pages = kv_pool_.slot_pages(slot_id);
+     runtime_.set_slot_pages(slot_id, pages);
+@@ -968,10 +975,10 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
+     ar->is_prefilling = true;
+ 
+     if (drafter_ != nullptr && start_pos > 0) {
+-        drafter_->observe_slot(
+-            slot_id, 0,
++        restore_drafter_prefix(
++            slot_id,
+             std::span<const int32_t>(ar->all_tokens.data(), static_cast<std::size_t>(start_pos)),
+-            nullptr, runtime_.stream());
++            req->image_digests);
+         ar->suffix_synced_pos = start_pos;
+     }
+ 
+@@ -1211,6 +1218,12 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
+             save.commit();
+         }
+         if (ck.checkpoint_slot >= 0) {
++            if (drafter_ != nullptr && active_req.neural_synced_pos == split.split_to_save) {
++                drafter_->save_slot_context(
++                    active_req.slot_id,
++                    plan::drafter_prefix_key(split_prefix, active_req.req->image_digests),
++                    runtime_.stream());
++            }
+             active_req.highest_saved_split =
+                 std::max(active_req.highest_saved_split, split.split_to_save);
+         }
+diff --git a/src/engine/loop.h b/src/engine/loop.h
+index 3640a43..9ccf1b0 100644
+--- a/src/engine/loop.h
++++ b/src/engine/loop.h
+@@ -356,6 +356,8 @@ class Loop {
+     void seal_and_sync(ActiveReq& ar, bool force_seal_tail = false);
+     static bool is_identity_pages(std::span<const int32_t> pages) noexcept;
+     void reset_slot_and_drafter(int32_t slot_id) noexcept;
++    void restore_drafter_prefix(int32_t slot_id, std::span<const int32_t> prefix,
++                                std::span<const tier::ImageDigest> images);
+     models::SlotSampling build_slot_sampling(const ActiveReq& ar, bool has_gumbel) const noexcept;
+     bool commit_tokens_state_only(ActiveReq& active_req, std::span<const int32_t> tokens,
+                                   std::span<const TokenLogprob> logprobs,
+diff --git a/src/engine/loop_decode.cpp b/src/engine/loop_decode.cpp
+index 4588e7b..c973e9c 100644
+--- a/src/engine/loop_decode.cpp
++++ b/src/engine/loop_decode.cpp
+@@ -1163,11 +1163,11 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
+         if (drafter_ != nullptr) {
+             drafter_->reset_slot(new_slot_id, runtime_.stream());
+             if (start_pos_tokens > 0) {
+-                drafter_->observe_slot(
+-                    new_slot_id, 0,
++                restore_drafter_prefix(
++                    new_slot_id,
+                     std::span<const int32_t>(target->all_tokens.data(),
+                                              static_cast<std::size_t>(start_pos_tokens)),
+-                    nullptr, runtime_.stream());
++                    req->image_digests);
+             }
+         }
+         const std::vector<int32_t> penalty_history =
+diff --git a/src/engine/plan.cpp b/src/engine/plan.cpp
+index 6929648..1e54b15 100644
+--- a/src/engine/plan.cpp
++++ b/src/engine/plan.cpp
+@@ -551,6 +551,16 @@ int32_t victim(std::span<const KvSlotSnapshot> active_slots) noexcept {
+     return newest_slot;
+ }
+ 
++uint64_t drafter_prefix_key(std::span<const int32_t> tokens,
++                            std::span<const tier::ImageDigest> images) noexcept {
++    uint64_t key = math::fnv1a64(tokens.data(), tokens.size_bytes());
++    for (const tier::ImageDigest& image : images) {
++        if (image.start_token >= static_cast<int>(tokens.size())) break;
++        for (const uint64_t word : image.sha256) key = math::hash_combine(key, word);
++    }
++    return key;
++}
++
+ std::vector<int32_t> resume_penalties(std::span<const int32_t> prompt_ids,
+                                       std::span<const int32_t> committed_gen,
+                                       int repeat_last_n) {
+diff --git a/src/engine/plan.h b/src/engine/plan.h
+index 8ff7236..6e133e3 100644
+--- a/src/engine/plan.h
++++ b/src/engine/plan.h
+@@ -97,6 +97,9 @@ bool should_yield(int active_remaining_tokens, int waiting_min_tokens, int yield
+ 
+ int32_t victim(std::span<const KvSlotSnapshot> active_slots) noexcept;
+ 
++uint64_t drafter_prefix_key(std::span<const int32_t> tokens,
++                            std::span<const tier::ImageDigest> images) noexcept;
++
+ std::vector<int32_t> resume_penalties(std::span<const int32_t> prompt_ids,
+                                       std::span<const int32_t> committed_gen,
+                                       int repeat_last_n);
+diff --git a/src/kernels/dense/dense.h b/src/kernels/dense/dense.h
+index 41d7961..81d03f0 100644
+--- a/src/kernels/dense/dense.h
++++ b/src/kernels/dense/dense.h
+@@ -90,6 +90,10 @@ std::size_t small_gemm_q8_scratch_bytes(int m, int cols) noexcept;
+ void prepare_small_gemm_q8(const void* x_bf16, int m, int cols, bool needs_sum, void* ws,
+                            std::size_t ws_bytes, Stream stream);
+ 
++void small_gemm_f32(const void* x_bf16, int m, const weights::Dense& w, float* out_f32, void* ws,
++                    std::size_t ws_bytes, const gpu::Facts& facts, const gpu::Paths& paths,
++                    Stream stream);
++
+ void small_gemm_bf16(const void* x_bf16, int m, int cols, const weights::Dense& w, void* out_bf16,
+                      void* ws, std::size_t ws_bytes, bool x_q8_ready, const gpu::Facts& facts,
+                      const gpu::Paths& paths, Stream stream, DenseEpilogue epi = {});
+diff --git a/src/kernels/dense/gemv.cu b/src/kernels/dense/gemv.cu
+index f4f06ea..daf70dc 100644
+--- a/src/kernels/dense/gemv.cu
++++ b/src/kernels/dense/gemv.cu
+@@ -799,7 +799,8 @@ bool supports_gemv(const weights::Dense& w, int rows) noexcept {
+     }
+     if (rows <= 0 || rows > k_max_decode_m) return false;
+     if (!is_native_format(w.format)) {
+-        return w.layout != weights::DenseLayout::s8tc_16x32 || w.row_map == nullptr;
++        return w.layout != weights::DenseLayout::s8tc_16x32 ||
++               (w.row_map == nullptr && (w.cols >> 5) <= k_q8_max_blocks);
+     }
+     return w.layout == weights::DenseLayout::row_major && w.zeros == nullptr &&
+            w.group_elems == 0 && w.rows > 0 && w.cols >= 256 && (w.cols & 255) == 0 &&
+diff --git a/src/kernels/dense/gemv_q8_quant.cu b/src/kernels/dense/gemv_q8_quant.cu
+index 2b1ba37..7b0ebf7 100644
+--- a/src/kernels/dense/gemv_q8_quant.cu
++++ b/src/kernels/dense/gemv_q8_quant.cu
+@@ -4,6 +4,7 @@
+ #include <cuda_bf16.h>
+ #include <cuda_runtime.h>
+ 
++#include <algorithm>
+ #include <array>
+ #include <atomic>
+ #include <cstddef>
+@@ -49,7 +50,8 @@ Q8ScratchDev q8_scratch_for_current_device(cudaStream_t init_stream) {
+     constexpr std::size_t k_silu_partial_bytes =
+         static_cast<std::size_t>(k_q8_splitk_max_tiles) * k_silu_splitk_max * 32 *
+         k_max_decode_m * sizeof(float);
+-    constexpr std::size_t k_partial_bytes = k_q8_partial_floats * sizeof(float);
++    constexpr std::size_t k_partial_bytes =
++        std::max(k_q8_partial_floats, k_rowtile_partial_floats) * sizeof(float);
+     static_assert(k_base_partial_bytes <= k_partial_bytes);
+     static_assert(k_silu_partial_bytes <= k_partial_bytes);
+     constexpr std::size_t k_done_bytes =
+diff --git a/src/kernels/dense/s8tc.cu b/src/kernels/dense/s8tc.cu
+index de0a8a7..772fc71 100644
+--- a/src/kernels/dense/s8tc.cu
++++ b/src/kernels/dense/s8tc.cu
+@@ -664,6 +664,11 @@ void s8tc_gemv_q8(const weights::Dense& w, int m, const int32_t* q8_qs, const fl
+                  "dense::s8tc_gemv_q8: invalid descriptor");
+     SEPPIA_CHECK(m <= 16 || epi.kind == DenseEpilogueKind::none,
+                  "dense::s8tc_gemv_q8: fused epilogue requires m <= 16");
++    if (!use_pdl &&
++        try_s8tc_rowtile_q8(w, m, q8_qs, q8_ds, out_bf16, out_f32, sms, use_l2, stream, split_partial,
++                            split_done, epi)) {
++        return;
++    }
+     dispatch_s8tc_fmt(w.format, "dense::s8tc_gemv_q8: unsupported format", [&](auto fmt_c) {
+         launch_s8tc_gemv_evict<std::decay_t<decltype(fmt_c)>::value>(
+             w, m, q8_qs, q8_ds, out_bf16, out_f32, sms, use_pdl, use_l2, split_partial, split_done,
+diff --git a/src/kernels/dense/s8tc_rowtile.cu b/src/kernels/dense/s8tc_rowtile.cu
+new file mode 100644
+index 0000000..4a49c71
+--- /dev/null
++++ b/src/kernels/dense/s8tc_rowtile.cu
+@@ -0,0 +1,232 @@
++#include "kernels/dense/s8tc_device.cuh"
++
++#include "core/cuda_check.h"
++#include "kernels/common/mma.cuh"
++#include "kernels/common/pdl.cuh"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <type_traits>
++
++namespace seppia::kernels::dense {
++namespace {
++
++using namespace detail;
++
++template <weights::DenseFormat Fmt, int RowWarps, int KWarps, int Octets, int KStage, int Depth,
++          int Resident, bool OutF32, l2::Evict Evict>
++__global__ void __launch_bounds__(RowWarps* KWarps * 32, Resident)
++s8tc_rowtile_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
++                    const float2* __restrict__ q8_ds, void* __restrict__ out, int rows,
++                    int cols, int active_m, int split_k, float* __restrict__ partial,
++                    uint32_t* __restrict__ done, DenseEpilogue epi) {
++    constexpr int k_threads = RowWarps * KWarps * 32;
++    constexpr int k_cols = Octets * 8;
++    constexpr std::size_t k_tb = s8tc_tile_bytes_ct<Fmt>();
++    constexpr int k_qs_stride = KStage * 8 + 4;
++    constexpr int k_ds_stride = KStage;
++    constexpr int k_bufs = 3;
++    __shared__ alignas(16) int32_t sm_qs[k_bufs][k_cols][k_qs_stride];
++    __shared__ alignas(16) float2 sm_ds[k_bufs][k_cols][k_ds_stride];
++    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, gid = lane >> 2, gth = lane & 3;
++    const int rw = wid / KWarps, kw = wid % KWarps;
++    const int n_blks = cols >> 5;
++    const int sk = blockIdx.y;
++    const int stages_all = n_blks / KStage;
++    const int st0 = sk * stages_all / split_k, st1 = (sk + 1) * stages_all / split_k;
++    const int blk_end = st1 * KStage;
++    const int tile_idx = blockIdx.x * RowWarps + rw;
++    const bool valid = tile_idx * 16 < rows;
++    const uint8_t* tp = w_tiles + static_cast<std::size_t>(valid ? tile_idx : 0) * n_blks * k_tb;
++    const uint64_t wpol = l2::policy<Evict>();
++    auto stage_in = [&](int st, int b) {
++        const int blk0 = st * KStage;
++#pragma unroll
++        for (int i = tid; i < k_cols * KStage * 2; i += k_threads) {
++            const int lm = i / (KStage * 2), c = i % (KStage * 2);
++            const bool on = lm < active_m;
++            cp_async16(&sm_qs[b][lm][c * 4],
++                       q8_qs + (static_cast<std::size_t>(on ? lm : 0) * n_blks + blk0) * 8u + c * 4,
++                       on ? 16 : 0);
++        }
++#pragma unroll
++        for (int i = tid; i < k_cols * KStage / 2; i += k_threads) {
++            const int lm = i / (KStage / 2), c = i % (KStage / 2);
++            const bool on = lm < active_m;
++            cp_async16(&sm_ds[b][lm][c * 2],
++                       q8_ds + static_cast<std::size_t>(on ? lm : 0) * n_blks + blk0 + c * 2,
++                       on ? 16 : 0);
++        }
++        cp_async_commit();
++    };
++    float acc[Octets][4];
++#pragma unroll
++    for (int o = 0; o < Octets; ++o)
++#pragma unroll
++        for (int j = 0; j < 4; ++j) acc[o][j] = 0.0f;
++    auto step = [&](const RawTile<Fmt>& rt, int b, int k) {
++        uint32_t a0, a1, a2, a3;
++        float dw0, dm0, dw1, dm1;
++        unpack_raw_tile<Fmt>(rt, a0, a1, a2, a3, dw0, dm0, dw1, dm1);
++#pragma unroll
++        for (int o = 0; o < Octets; ++o) {
++            const int32_t* q = &sm_qs[b][o * 8 + gid][k * 8 + gth];
++            const uint32_t b0 = q[0], b1 = q[4];
++            const float2 ds0 = sm_ds[b][o * 8 + 2 * gth][k];
++            const float2 ds1 = sm_ds[b][o * 8 + 2 * gth + 1][k];
++            int32_t s[4] = {0, 0, 0, 0};
++            if constexpr (Fmt == weights::DenseFormat::q6_k) {
++                int32_t h[4] = {0, 0, 0, 0};
++                const uint32_t lo[4] = {a0, a1, 0u, 0u}, hi[4] = {0u, 0u, a2, a3};
++                mma_m16n8k32_s8(s, lo, b0, 0u);
++                mma_m16n8k32_s8(h, hi, 0u, b1);
++                acc[o][0] = fmaf(ds0.x, fmaf(dw0, (float)s[0], dm0 * (float)h[0]), acc[o][0]);
++                acc[o][1] = fmaf(ds1.x, fmaf(dw0, (float)s[1], dm0 * (float)h[1]), acc[o][1]);
++                acc[o][2] = fmaf(ds0.x, fmaf(dw1, (float)s[2], dm1 * (float)h[2]), acc[o][2]);
++                acc[o][3] = fmaf(ds1.x, fmaf(dw1, (float)s[3], dm1 * (float)h[3]), acc[o][3]);
++            } else {
++                const uint32_t a[4] = {a0, a1, a2, a3};
++                mma_m16n8k32_s8(s, a, b0, b1);
++                acc[o][0] = fmaf(dw0 * ds0.x, (float)s[0], fmaf(-dm0, ds0.y, acc[o][0]));
++                acc[o][1] = fmaf(dw0 * ds1.x, (float)s[1], fmaf(-dm0, ds1.y, acc[o][1]));
++                acc[o][2] = fmaf(dw1 * ds0.x, (float)s[2], fmaf(-dm1, ds0.y, acc[o][2]));
++                acc[o][3] = fmaf(dw1 * ds1.x, (float)s[3], fmaf(-dm1, ds1.y, acc[o][3]));
++            }
++        }
++    };
++    auto fetch = [&](int blk) {
++        RawTile<Fmt> r{};
++        if (valid && blk < blk_end) r = fetch_raw_tile<Fmt, Evict>(tp + static_cast<std::size_t>(blk) * k_tb, lane, gid, wpol);
++        return r;
++    };
++    stage_in(st0, 0);
++    if (st0 + 1 < st1) stage_in(st0 + 1, 1); else cp_async_commit();
++    int blk = st0 * KStage + kw;
++    RawTile<Fmt> ring[Depth];
++#pragma unroll
++    for (int d = 0; d < Depth; ++d) ring[d] = fetch(blk + d * KWarps);
++    int b = 0;
++#pragma unroll 1
++    for (int st = st0; st < st1; ++st) {
++        cp_async_wait<1>();
++        __syncthreads();
++        const int nb = (b + 2) % 3;
++        if (st + 2 < st1) stage_in(st + 2, nb); else cp_async_commit();
++#pragma unroll
++        for (int k = kw; k < KStage; k += KWarps) {
++            const RawTile<Fmt> nx = fetch(blk + Depth * KWarps);
++            if (valid) step(ring[0], b, k);
++#pragma unroll
++            for (int d = 0; d + 1 < Depth; ++d) ring[d] = ring[d + 1];
++            ring[Depth - 1] = nx;
++            blk += KWarps;
++        }
++        __syncthreads();
++        b = (b + 1) % 3;
++    }
++    __shared__ float red[KWarps][RowWarps * 16][k_cols];
++#pragma unroll
++    for (int o = 0; o < Octets; ++o) {
++        red[kw][rw * 16 + gid][o * 8 + 2 * gth] = acc[o][0];
++        red[kw][rw * 16 + gid][o * 8 + 2 * gth + 1] = acc[o][1];
++        red[kw][rw * 16 + gid + 8][o * 8 + 2 * gth] = acc[o][2];
++        red[kw][rw * 16 + gid + 8][o * 8 + 2 * gth + 1] = acc[o][3];
++    }
++    __syncthreads();
++    constexpr int k_vals = RowWarps * 16 * k_cols;
++    if (split_k > 1) {
++        for (int i = tid; i < k_vals; i += k_threads) {
++            float s = 0.0f;
++#pragma unroll
++            for (int w = 0; w < KWarps; ++w) s += red[w][i / k_cols][i % k_cols];
++            __stcg(partial + (static_cast<std::size_t>(blockIdx.x) * split_k + sk) * k_vals + i, s);
++        }
++        __syncthreads();
++        __shared__ uint32_t last;
++        if (tid == 0) last = splitk_arrive_last(done, blockIdx.x, split_k);
++        __syncthreads();
++        if (last == 0u) return;
++    }
++    for (int i = tid; i < k_vals; i += k_threads) {
++        const int lr = i / k_cols, lm = i % k_cols, gr = blockIdx.x * RowWarps * 16 + lr;
++        if (gr >= rows || lm >= active_m) continue;
++        float s = 0.0f;
++        if (split_k > 1) {
++            for (int j = 0; j < split_k; ++j) s += __ldcg(partial + (static_cast<std::size_t>(blockIdx.x) * split_k + j) * k_vals + i);
++        } else {
++#pragma unroll
++            for (int w = 0; w < KWarps; ++w) s += red[w][lr][lm];
++        }
++        const std::size_t off = static_cast<std::size_t>(lm) * rows + gr;
++        if constexpr (OutF32) static_cast<float*>(out)[off] = s;
++        else store_dense_bf16(static_cast<uint16_t*>(out), off, s, epi);
++    }
++}
++
++inline constexpr int k_rowtile_row_warps = 8;
++inline constexpr int k_rowtile_min_rows = 1024;
++
++template <weights::DenseFormat Fmt, int Octets, bool OutF32, l2::Evict Evict>
++void launch_rowtile(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,
++                    void* out, int sms, float* partial, uint32_t* done, DenseEpilogue epi,
++                    Stream stream) {
++    constexpr int k_rows = k_rowtile_row_warps * 16;
++    const int gx = (w.rows + k_rows - 1) / k_rows;
++    int split_k = 1;
++    if (partial != nullptr && done != nullptr && gx <= k_q8_done_max_tiles) {
++        const std::size_t per_split = static_cast<std::size_t>(gx) * k_rows * Octets * 8;
++        const int fit = static_cast<int>(k_rowtile_partial_floats / per_split);
++        split_k = std::clamp((2 * sms + gx / 2) / gx, 1, std::clamp(fit, 1, w.cols / 128));
++    }
++    CUDA_CHECK(pdl_launch(s8tc_rowtile_kernel<Fmt, k_rowtile_row_warps, 1, Octets, 4, 3, 2, OutF32, Evict>,
++                          dim3(static_cast<unsigned>(gx), static_cast<unsigned>(split_k)),
++                          dim3(k_rowtile_row_warps * 32), 0, stream, false,
++                          static_cast<const uint8_t*>(w.data), q8_qs, q8_ds,
++                          out, w.rows, w.cols, m, split_k, partial,
++                          done, epi));
++}
++
++template <weights::DenseFormat Fmt, bool OutF32, l2::Evict Evict>
++void launch_rowtile_octets(const weights::Dense& w, int m, const int32_t* q8_qs,
++                           const float2* q8_ds, void* out, int sms, float* partial,
++                           uint32_t* done, DenseEpilogue epi, Stream stream) {
++    if (m <= 16) {
++        launch_rowtile<Fmt, 2, OutF32, Evict>(w, m, q8_qs, q8_ds, out, sms, partial, done, epi, stream);
++    } else if (m <= 24) {
++        launch_rowtile<Fmt, 3, OutF32, Evict>(w, m, q8_qs, q8_ds, out, sms, partial, done, epi, stream);
++    } else {
++        launch_rowtile<Fmt, 4, OutF32, Evict>(w, m, q8_qs, q8_ds, out, sms, partial, done, epi, stream);
++    }
++}
++
++}  // namespace
++
++namespace detail {
++
++bool try_s8tc_rowtile_q8(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,
++                         void* out_bf16, float* out_f32, int sms, bool use_l2, Stream stream, float* split_partial,
++                         uint32_t* split_done, DenseEpilogue epi) {
++    const bool q4 = w.format == weights::DenseFormat::q4_k;
++    if (m <= k_max_decode_m || m > k_max_batch_decode_m || w.rows < k_rowtile_min_rows ||
++        (w.cols % 128) != 0 || (!q4 && w.format != weights::DenseFormat::q6_k)) {
++        return false;
++    }
++    const auto launch = [&](auto out_f32_c, auto evict_c, void* out) {
++        constexpr bool k_f32 = decltype(out_f32_c)::value;
++        constexpr l2::Evict k_evict = std::decay_t<decltype(evict_c)>::value;
++        const auto fn = q4 ? launch_rowtile_octets<weights::DenseFormat::q4_k, k_f32, k_evict>
++                           : launch_rowtile_octets<weights::DenseFormat::q6_k, k_f32, k_evict>;
++        fn(w, m, q8_qs, q8_ds, out, sms, split_partial, split_done, epi, stream);
++    };
++    l2::dispatch_evict(use_l2, [&](auto evict_c) {
++        if (out_f32 != nullptr) launch(std::true_type{}, evict_c, out_f32);
++        else launch(std::false_type{}, evict_c, out_bf16);
++    });
++    return true;
++}
++
++}  // namespace detail
++}  // namespace seppia::kernels::dense
+diff --git a/src/kernels/dense/s8tc_tiles.cuh b/src/kernels/dense/s8tc_tiles.cuh
+index fc9f927..94fe29b 100644
+--- a/src/kernels/dense/s8tc_tiles.cuh
++++ b/src/kernels/dense/s8tc_tiles.cuh
+@@ -18,6 +18,7 @@ namespace seppia::kernels::dense::detail {
+ 
+ inline constexpr int k_q8_done_max_tiles = 1024;
+ inline constexpr std::size_t k_q8_partial_floats = std::size_t{262144};
++inline constexpr std::size_t k_rowtile_partial_floats = std::size_t{1} << 20;
+ 
+ struct alignas(16) S8tcTileQ4_0 {
+     uint2 ql[32];
+@@ -303,6 +304,10 @@ void s8tc_dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_sc
+ void s8tc_dequant_int8_rows(const weights::Dense& w, int8_t* out_i8, float* out_scales,
+                             Stream stream);
+ 
++bool try_s8tc_rowtile_q8(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,
++                         void* out_bf16, float* out_f32, int sms, bool use_l2, Stream stream,
++                         float* split_partial, uint32_t* split_done, DenseEpilogue epi);
++
+ void s8tc_gemv_q8(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,
+                   void* out_bf16, float* out_f32, int sms, bool use_pdl, bool use_l2, Stream stream,
+                   float* split_partial = nullptr, uint32_t* split_done = nullptr,
+diff --git a/src/kernels/dense/small_gemm.cu b/src/kernels/dense/small_gemm.cu
+index 133e7a2..49d1744 100644
+--- a/src/kernels/dense/small_gemm.cu
++++ b/src/kernels/dense/small_gemm.cu
+@@ -268,7 +268,7 @@ bf16_row1_dot_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* _
+ }  // namespace
+ 
+ bool supports_small_gemm_q8(const weights::Dense& w, int m) noexcept {
+-    return m > k_max_decode_m && m <= k_small_gemm_max_m &&
++    return m > ((w.cols >> 5) > detail::k_q8_max_blocks ? 0 : k_max_decode_m) && m <= k_small_gemm_max_m &&
+            w.layout == weights::DenseLayout::s8tc_16x32 && w.row_map == nullptr && w.rows > 0 &&
+            w.cols >= 256 && (w.cols & 255) == 0 &&
+            (w.data == nullptr || (reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u) &&
+@@ -310,6 +310,24 @@ void prepare_small_gemm_q8(const void* x_bf16, int m, int cols, bool needs_sum,
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
++void small_gemm_f32(const void* x_bf16, int m, const weights::Dense& w, float* out_f32, void* ws,
++                    std::size_t ws_bytes, const gpu::Facts& facts, const gpu::Paths& paths,
++                    Stream stream) {
++    SEPPIA_CHECK(w.data != nullptr && out_f32 != nullptr && ws != nullptr &&
++                     m <= k_max_batch_decode_m && supports_small_gemm_q8(w, m),
++                 "dense::small_gemm_f32: invalid arguments");
++    prepare_small_gemm_q8(x_bf16, m, w.cols, q8_1_needs_sum(w.format), ws, ws_bytes, stream);
++    const std::size_t qs_bytes = math::align_up(
++        static_cast<std::size_t>(m) * static_cast<std::size_t>(w.cols), std::size_t{256});
++    const auto* qs = static_cast<const int32_t*>(ws);
++    const auto* ds = reinterpret_cast<const float2*>(static_cast<const std::byte*>(ws) + qs_bytes);
++    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
++    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
++    const detail::Q8ScratchDev q8 = detail::q8_scratch_for_current_device(stream);
++    detail::s8tc_gemv_q8(w, m, qs, ds, nullptr, out_f32, facts.sms, use_pdl, use_l2, stream,
++                         q8.split_partial, q8.split_done);
++}
++
+ void small_gemm_bf16(const void* x_bf16, int m, int cols, const weights::Dense& w, void* out_bf16,
+                      void* ws, std::size_t ws_bytes, bool x_q8_ready, const gpu::Facts& facts,
+                      const gpu::Paths& paths, Stream stream, DenseEpilogue epi) {
+diff --git a/src/kernels/head/dense_topk.cu b/src/kernels/head/dense_topk.cu
+new file mode 100644
+index 0000000..1fc2b4f
+--- /dev/null
++++ b/src/kernels/head/dense_topk.cu
+@@ -0,0 +1,133 @@
++#include "kernels/head/head.h"
++
++#include "core/check.h"
++#include "core/cuda_check.h"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++
++namespace seppia::kernels::head {
++namespace {
++
++inline constexpr int k_threads = 256;
++inline constexpr int k_parts = 16;
++inline constexpr int k_groups = k_threads * k_parts;
++
++struct RowScratch {
++    uint32_t group_max[k_groups];
++    int32_t candidates[k_groups];
++    uint32_t threshold;
++    int32_t count;
++};
++
++__device__ __forceinline__ uint32_t ordered_bits(float v) {
++    const uint32_t bits = __float_as_uint(v);
++    return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
++}
++
++__device__ __forceinline__ int group_of_thread() {
++    return static_cast<int>(blockIdx.y) * k_threads + static_cast<int>(threadIdx.x);
++}
++
++__global__ void __launch_bounds__(k_threads)
++group_max_kernel(const float* __restrict__ logits, int vocab, int64_t stride,
++                 RowScratch* __restrict__ scratch) {
++    const float* row = logits + static_cast<std::size_t>(blockIdx.x) * stride;
++    const int group = group_of_thread();
++    uint32_t best = 0u;
++    for (int i = group; i < vocab; i += k_groups) best = max(best, ordered_bits(row[i]));
++    scratch[blockIdx.x].group_max[group] = best;
++}
++
++__global__ void __launch_bounds__(k_threads)
++kth_group_max_kernel(int top_k, RowScratch* __restrict__ scratch) {
++    RowScratch& row = scratch[blockIdx.x];
++    __shared__ int above;
++    uint32_t values[k_parts];
++    for (int p = 0; p < k_parts; ++p) values[p] = row.group_max[p * k_threads + threadIdx.x];
++    uint32_t threshold = 0u;
++    for (int bit = 31; bit >= 0; --bit) {
++        const uint32_t probe = threshold | (1u << bit);
++        if (threadIdx.x == 0) above = 0;
++        __syncthreads();
++        int mine = 0;
++        for (int p = 0; p < k_parts; ++p) mine += values[p] >= probe ? 1 : 0;
++        if (mine > 0) atomicAdd(&above, mine);
++        __syncthreads();
++        if (above >= top_k) threshold = probe;
++        __syncthreads();
++    }
++    if (threadIdx.x == 0) {
++        row.threshold = threshold;
++        row.count = 0;
++    }
++}
++
++__global__ void __launch_bounds__(k_threads)
++collect_candidates_kernel(const float* __restrict__ logits, int vocab, int64_t stride,
++                          RowScratch* __restrict__ scratch) {
++    const float* values = logits + static_cast<std::size_t>(blockIdx.x) * stride;
++    RowScratch& row = scratch[blockIdx.x];
++    const int group = group_of_thread();
++    const uint32_t threshold = row.threshold;
++    if (row.group_max[group] < threshold) return;
++    for (int i = group; i < vocab; i += k_groups) {
++        if (ordered_bits(values[i]) < threshold) continue;
++        const int slot = atomicAdd(&row.count, 1);
++        if (slot < k_groups) row.candidates[slot] = i;
++    }
++}
++
++__global__ void __launch_bounds__(k_threads)
++rank_candidates_kernel(const float* __restrict__ logits, int64_t stride, int top_k,
++                       const RowScratch* __restrict__ scratch, int32_t* __restrict__ ids_out,
++                       float* __restrict__ vals_out) {
++    __shared__ uint32_t keys[k_groups];
++    const float* values = logits + static_cast<std::size_t>(blockIdx.x) * stride;
++    const RowScratch& row = scratch[blockIdx.x];
++    const int count = min(row.count, k_groups);
++    for (int i = threadIdx.x; i < count; i += k_threads) {
++        keys[i] = ordered_bits(values[row.candidates[i]]);
++    }
++    __syncthreads();
++    for (int i = threadIdx.x; i < count; i += k_threads) {
++        const int id = row.candidates[i];
++        int rank = 0;
++        for (int j = 0; j < count && rank < top_k; ++j) {
++            rank += (keys[j] > keys[i] || (keys[j] == keys[i] && row.candidates[j] < id)) ? 1 : 0;
++        }
++        if (rank >= top_k) continue;
++        const std::size_t out = static_cast<std::size_t>(blockIdx.x) * top_k + rank;
++        ids_out[out] = id;
++        vals_out[out] = values[id];
++    }
++}
++
++}  // namespace
++
++std::size_t dense_topk_scratch_bytes(int rows) noexcept {
++    return static_cast<std::size_t>(std::max(rows, 0)) * sizeof(RowScratch);
++}
++
++void dense_topk(const float* logits, int rows, int vocab, int64_t stride, int top_k,
++                int32_t* ids_out, float* vals_out, void* scratch, std::size_t scratch_bytes,
++                Stream stream) {
++    SEPPIA_CHECK(logits && ids_out && vals_out && scratch, "head::dense_topk: null pointer");
++    SEPPIA_CHECK(rows >= 1 && vocab >= k_groups && stride >= vocab && top_k >= 1 &&
++                     top_k <= k_groups && scratch_bytes >= dense_topk_scratch_bytes(rows),
++                 "head::dense_topk: invalid arguments");
++    auto* rs = static_cast<RowScratch*>(scratch);
++    const dim3 parts(static_cast<unsigned>(rows), k_parts);
++    const dim3 per_row(static_cast<unsigned>(rows));
++    group_max_kernel<<<parts, k_threads, 0, stream>>>(logits, vocab, stride, rs);
++    kth_group_max_kernel<<<per_row, k_threads, 0, stream>>>(top_k, rs);
++    collect_candidates_kernel<<<parts, k_threads, 0, stream>>>(logits, vocab, stride, rs);
++    rank_candidates_kernel<<<per_row, k_threads, 0, stream>>>(logits, stride, top_k, rs,
++                                                              ids_out, vals_out);
++    CUDA_CHECK(cudaGetLastError());
++}
++
++}  // namespace seppia::kernels::head
+diff --git a/src/kernels/head/head.h b/src/kernels/head/head.h
+index ee44577..ccf34dc 100644
+--- a/src/kernels/head/head.h
++++ b/src/kernels/head/head.h
+@@ -285,6 +285,12 @@ void sample_sparse_topk(const int32_t* cand_ids_dev, const float* cand_logits_de
+ 
+ inline constexpr int k_max_pruned_topk = 64;
+ 
++std::size_t dense_topk_scratch_bytes(int rows) noexcept;
++
++void dense_topk(const float* logits, int rows, int vocab, int64_t stride, int top_k,
++                int32_t* ids_out, float* vals_out, void* scratch, std::size_t scratch_bytes,
++                Stream stream);
++
+ void sample_topk(const int32_t* topk_ids, const float* topk_vals, int rows, int top_k,
+                  const SamplingParams& params, SamplerRng& rng, int32_t* out, Stream stream);
+ 
+@@ -299,7 +305,8 @@ void verify_accept_tree_greedy(const int32_t* target_argmax, const TreeSpec* tre
+ void verify_accept_tree_topk(const int32_t* topk_ids, const float* topk_vals, int top_k,
+                              const TreeSpec* tree_spec, const SamplingParams& params,
+                              uint64_t rng_seed, uint64_t rng_counter, AcceptResult* accept_out,
+-                             TreeCommit* commit_out, int32_t* emitted_out, Stream stream);
++                             TreeCommit* commit_out, int32_t* emitted_out, Stream stream,
++                             int row_stride = 0);
+ 
+ struct SlotModifierDesc {
+     const uint32_t* counts_dev = nullptr;
+diff --git a/src/kernels/head/select.cu b/src/kernels/head/select.cu
+index 4e72068..3e2bd59 100644
+--- a/src/kernels/head/select.cu
++++ b/src/kernels/head/select.cu
+@@ -575,7 +575,7 @@ verify_accept_tree_greedy_kernel(const int32_t* __restrict__ target_argmax,
+ 
+ __global__ void __launch_bounds__(32)
+ verify_accept_tree_topk_kernel(const int32_t* __restrict__ topk_ids,
+-                               const float* __restrict__ topk_vals, int top_k,
++                               const float* __restrict__ topk_vals, int row_stride, int top_k,
+                                const TreeSpec* __restrict__ tree_spec, float temperature,
+                                float top_p, float min_p, float softcap, unsigned long long seed,
+                                unsigned long long counter, AcceptResult* __restrict__ accept_out,
+@@ -588,8 +588,8 @@ verify_accept_tree_topk_kernel(const int32_t* __restrict__ topk_ids,
+     int accepted = 0;
+     commit_out->path[0] = 0;
+     for (;;) {
+-        const int32_t* ids = topk_ids + static_cast<std::size_t>(cur) * top_k;
+-        const float* vals = topk_vals + static_cast<std::size_t>(cur) * top_k;
++        const int32_t* ids = topk_ids + static_cast<std::size_t>(cur) * row_stride;
++        const float* vals = topk_vals + static_cast<std::size_t>(cur) * row_stride;
+         compute_sorted_topk_probs(vals, top_k, temperature, top_p, min_p, softcap, probs);
+         const float u =
+             static_cast<float>(
+@@ -863,13 +863,15 @@ apply_logit_softcap_kernel(float* __restrict__ logits, std::size_t elems, float
+ void verify_accept_tree_topk(const int32_t* topk_ids, const float* topk_vals, int top_k,
+                              const TreeSpec* tree_spec, const SamplingParams& params,
+                              uint64_t rng_seed, uint64_t rng_counter, AcceptResult* accept_out,
+-                             TreeCommit* commit_out, int32_t* emitted_out, Stream stream) {
++                             TreeCommit* commit_out, int32_t* emitted_out, Stream stream,
++                             int row_stride) {
++    if (row_stride == 0) row_stride = top_k;
+     SEPPIA_CHECK(topk_ids && topk_vals && tree_spec && accept_out && commit_out && emitted_out,
+                  "head::verify_accept_tree_topk: null pointer");
+-    SEPPIA_CHECK(top_k >= 1 && top_k <= k_max_pruned_topk,
++    SEPPIA_CHECK(top_k >= 1 && top_k <= k_max_pruned_topk && row_stride >= top_k,
+                  "head::verify_accept_tree_topk: invalid top_k");
+     verify_accept_tree_topk_kernel<<<1, 32, 0, stream>>>(
+-        topk_ids, topk_vals, top_k, tree_spec, params.temperature, params.top_p, params.min_p,
++        topk_ids, topk_vals, row_stride, top_k, tree_spec, params.temperature, params.top_p, params.min_p,
+         params.softcap, rng_seed, rng_counter, accept_out, commit_out, emitted_out);
+     CUDA_CHECK(cudaGetLastError());
+ }
+diff --git a/src/models/common/dflash2.h b/src/models/common/dflash2.h
+index 3fc4afc..e77ef98 100644
+--- a/src/models/common/dflash2.h
++++ b/src/models/common/dflash2.h
+@@ -244,6 +244,9 @@ class DFlash2 final : public draft::Drafter {
+                     std::size_t vram_floor_bytes = 0) override;
+     void reset_slot(int32_t slot_id, Stream stream) override;
+     void retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stream) override;
++    void save_slot_context(int32_t slot_id, uint64_t prefix_key, Stream stream) override;
++    bool restore_slot_context(int32_t slot_id, uint64_t prefix_key, int prefix_tokens,
++                              Stream stream) override;
+     void observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
+                       const uint16_t* taps_bf16_dev, Stream stream) override;
+     void observe_slots(std::span<const draft::ObserveSlot> slots,
+@@ -402,6 +405,11 @@ class DFlash2 final : public draft::Drafter {
+     int slot_count_ = 1;
+     bool slots_initialized_ = false;
+     std::vector<cuda::DeviceBuffer> extra_kv_rings_;
++    struct SlotContext {
++        uint64_t prefix_key = 0;
++        cuda::PinnedHost ring;
++    };
++    std::vector<SlotContext> slot_contexts_;
+     BatchDeviceParams* batch_params_dev_ = nullptr;
+     cuda::PinnedHost batch_io_pinned_{};
+     cuda::PinnedHost cascade_io_pinned_{};
+diff --git a/src/models/common/dflash2/config.cpp b/src/models/common/dflash2/config.cpp
+index bdb3bb4..3e809b5 100644
+--- a/src/models/common/dflash2/config.cpp
++++ b/src/models/common/dflash2/config.cpp
+@@ -396,7 +396,9 @@ std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::DenseFormat
+             scale_b = r * (c / 16u);
+         } else {
+             const weights::FormatSpec spec = weights::dense_spec(fmt);
+-            if (spec.block_bytes > 0 && spec.qk > 0) {
++            if (spec.s8tc_tile_bytes > 0) {
++                data_b = math::align_up(r, std::size_t{16}) / 16 * (c / 32) * spec.s8tc_tile_bytes;
++            } else if (spec.block_bytes > 0 && spec.qk > 0) {
+                 data_b = r * (c / static_cast<std::size_t>(spec.qk)) * spec.block_bytes;
+             }
+         }
+diff --git a/src/models/common/dflash2/graph.cpp b/src/models/common/dflash2/graph.cpp
+index 949c7fd..82d7a99 100644
+--- a/src/models/common/dflash2/graph.cpp
++++ b/src/models/common/dflash2/graph.cpp
+@@ -180,6 +180,20 @@ void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfl
+         }
+         return;
+     }
++    if (!lin.has_bias() && x.rows <= k_ctx_chunk_rows &&
++        seppia::kernels::dense::s8tc_supports_format(lin.w.format) &&
++        (c.is_measuring() ||
++         seppia::kernels::dense::supports_small_gemm_q8(lin.w, x.rows))) {
++        auto scope = c.scope();
++        auto ws = c.alloc_ws(
++            seppia::kernels::dense::small_gemm_q8_scratch_bytes(x.rows, lin.in_features()));
++        if (!c.is_measuring()) {
++            seppia::kernels::dense::small_gemm_bf16(x.data, x.rows, lin.in_features(), lin.w,
++                                                    y.data, ws.data, ws.bytes, false, *lin.facts,
++                                                    *lin.paths, c.stream);
++            return;
++        }
++    }
+     const int nvfp4_native_max_m =
+         (lin.w.nvfp4_act_mode == weights::Nvfp4ActMode::a16_only)
+             ? 128
+diff --git a/src/models/common/dflash2/load.cpp b/src/models/common/dflash2/load.cpp
+index a28379c..9328414 100644
+--- a/src/models/common/dflash2/load.cpp
++++ b/src/models/common/dflash2/load.cpp
+@@ -12,6 +12,7 @@
+ #include "core/uploader.h"
+ #include "kernels/blas/blas.h"
+ #include "kernels/dense/dense.h"
++#include "models/common/stage.h"
+ #include "models/common/weight_layout.h"
+ #include "seppia/vram.h"
+ 
+@@ -306,6 +307,19 @@ weights::Dense load_raw_quant_stacked(std::span<const checkpoint::TensorInfo* co
+         check_shape(*entries[i], {row_counts[i], cols});
+         total_rows += row_counts[i];
+     }
++    constexpr int k_s8tc_min_cols = 2048;
++    const bool rows_fit_tiles =
++        std::all_of(row_counts.begin(), row_counts.end(), [](int r) { return r % 16 == 0; });
++    if (cols >= k_s8tc_min_cols && cols % 256 == 0 && rows_fit_tiles &&
++        seppia::kernels::dense::s8tc_supports_format(fmt)) {
++        std::vector<model::TensorUploadPart> parts(entries.size());
++        for (std::size_t i = 0; i < entries.size(); ++i) parts[i] = {entries[i], row_counts[i]};
++        void* tiles = heap.alloc(seppia::kernels::dense::s8tc_matrix_bytes(fmt, total_rows, cols), 256);
++        model::upload_repack_s8tc_chunked(parts, total_rows, cols, fmt, tiles, uploader, stream);
++        weights::Dense out{tiles, nullptr, nullptr, nullptr, total_rows, cols, 0, fmt};
++        out.layout = weights::DenseLayout::s8tc_16x32;
++        return out;
++    }
+     const DenseSliceBytes total_slice = dense_slice_bytes(total_rows, cols, fmt);
+     auto* dst = static_cast<std::byte*>(heap.alloc(total_slice.data_bytes, 256));
+     std::size_t off = 0;
+diff --git a/src/models/common/dflash2/slots.cpp b/src/models/common/dflash2/slots.cpp
+index 70fd00d..bc01e21 100644
+--- a/src/models/common/dflash2/slots.cpp
++++ b/src/models/common/dflash2/slots.cpp
+@@ -10,10 +10,13 @@
+ #include <algorithm>
+ #include <array>
+ #include <cstring>
++#include <exception>
+ 
+ namespace seppia::dflash2 {
+ namespace {
+ 
++constexpr std::size_t k_slot_context_budget_bytes = std::size_t{1} << 30;
++
+ constexpr int pick_commit_proj_bucket(int rows, int max_rows) noexcept {
+     constexpr std::array<int, 11> k_buckets = {4, 8, 12, 16, 20, 24, 32, 48, 64, 96, 128};
+     for (int b : k_buckets) {
+@@ -340,6 +343,46 @@ void DFlash2::retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stre
+     if (slot_id == 0) length_ = std::max(0, prefix_tokens);
+ }
+ 
++void DFlash2::save_slot_context(int32_t slot_id, uint64_t prefix_key, Stream stream) {
++    last_stream_ = stream;
++    if (slot_id < 0 || slot_id >= slot_count_) return;
++    const auto existing = std::ranges::find(slot_contexts_, prefix_key, &SlotContext::prefix_key);
++    if (existing != slot_contexts_.end()) {
++        std::rotate(existing, existing + 1, slot_contexts_.end());
++        return;
++    }
++    const std::size_t max_contexts =
++        std::max<std::size_t>(1, k_slot_context_budget_bytes / kv_ring_bytes_);
++    if (slot_contexts_.size() < max_contexts) {
++        try {
++            slot_contexts_.push_back(SlotContext{prefix_key, cuda::PinnedHost(kv_ring_bytes_)});
++        } catch (const std::exception& e) {
++            perf::state().note("dflash2_slot_context_alloc_failed", e.what());
++            if (slot_contexts_.empty()) return;
++            std::rotate(slot_contexts_.begin(), slot_contexts_.begin() + 1, slot_contexts_.end());
++        }
++    } else {
++        std::rotate(slot_contexts_.begin(), slot_contexts_.begin() + 1, slot_contexts_.end());
++    }
++    SlotContext& context = slot_contexts_.back();
++    context.prefix_key = prefix_key;
++    CUDA_CHECK(cudaMemcpyAsync(context.ring.data(), slot_ring_base(slot_id), kv_ring_bytes_,
++                               cudaMemcpyDeviceToHost, stream));
++}
++
++bool DFlash2::restore_slot_context(int32_t slot_id, uint64_t prefix_key, int prefix_tokens,
++                                   Stream stream) {
++    last_stream_ = stream;
++    if (slot_id < 0 || slot_id >= slot_count_) return false;
++    const auto found = std::ranges::find(slot_contexts_, prefix_key, &SlotContext::prefix_key);
++    if (found == slot_contexts_.end()) return false;
++    std::rotate(found, found + 1, slot_contexts_.end());
++    CUDA_CHECK(cudaMemcpyAsync(slot_ring_base(slot_id), slot_contexts_.back().ring.data(),
++                               kv_ring_bytes_, cudaMemcpyHostToDevice, stream));
++    if (slot_id == 0) length_ = prefix_tokens;
++    return true;
++}
++
+ void DFlash2::observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
+                            const uint16_t* taps_bf16_dev, Stream stream) {
+     last_stream_ = stream;
+diff --git a/src/models/common/spec/suffix_hybrid.h b/src/models/common/spec/suffix_hybrid.h
+index 45cc31f..73e8554 100644
+--- a/src/models/common/spec/suffix_hybrid.h
++++ b/src/models/common/spec/suffix_hybrid.h
+@@ -145,6 +145,15 @@ class SuffixHybridMixin : public Base {
+         inner_.retain_slot_prefix(slot_id, prefix_tokens, stream);
+     }
+ 
++    void save_slot_context(int32_t slot_id, uint64_t prefix_key, Stream stream) override {
++        inner_.save_slot_context(slot_id, prefix_key, stream);
++    }
++
++    bool restore_slot_context(int32_t slot_id, uint64_t prefix_key, int prefix_tokens,
++                              Stream stream) override {
++        return inner_.restore_slot_context(slot_id, prefix_key, prefix_tokens, stream);
++    }
++
+     void observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
+                       const uint16_t* taps_bf16_dev, Stream stream) override {
+         if (!tokens.empty()) suffix_pool_.observe_slot(slot_id, start_token_pos, tokens);
+diff --git a/src/models/muse_glimmer/forward.cpp b/src/models/muse_glimmer/forward.cpp
+index 98aa9ee..238df11 100644
+--- a/src/models/muse_glimmer/forward.cpp
++++ b/src/models/muse_glimmer/forward.cpp
+@@ -261,6 +261,19 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
+                 k_stride = qkvg_dim;
+                 v_stride = qkvg_dim;
+                 gate_row_stride = qkvg_dim;
++            } else if (blk.qkg.data != nullptr) {
++                const int qkg_dim = 2 * q_dim + kv_dim;
++                auto qkg = c.alloc<__nv_bfloat16>(active_rows, qkg_dim);
++                auto v_raw = c.alloc<__nv_bfloat16>(active_rows, kv_dim);
++                make_step_linear(blk.qkg, active_rows).forward(c, xn_view, qkg);
++                make_step_linear(blk.w_v, active_rows).forward(c, xn_view, v_raw);
++                q_src = qkg.data;
++                k_src = qkg.data + q_dim;
++                v_src = v_raw.data;
++                gate_ptr = qkg.data + q_dim + kv_dim;
++                q_stride = qkg_dim;
++                k_stride = qkg_dim;
++                gate_row_stride = qkg_dim;
+             } else {
+                 auto q_raw = c.alloc<__nv_bfloat16>(active_rows, q_dim);
+                 auto k_raw = c.alloc<__nv_bfloat16>(active_rows, kv_dim);
+@@ -812,6 +825,36 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
+ 
+     if (key.head_kind == StepHeadKind::none) return;
+ 
++    const bool pruned_head = key.head_kind == StepHeadKind::pruned_argmax ||
++                             key.head_kind == StepHeadKind::pruned_topk;
++    if (pruned_head && key.step_kind == StepKind::wide_verify && logits_out != nullptr &&
++        out_rows <= k_max_decode_m &&
++        kernels::dense::supports_small_gemm_q8(weights_->lm_head, out_rows)) {
++        const int vocab = arch.vocab_size;
++        auto scope = c.scope();
++        auto head_ws =
++            c.alloc_ws(kernels::dense::small_gemm_q8_scratch_bytes(out_rows, hidden));
++        auto topk_ws = c.alloc_ws(kernels::head::dense_topk_scratch_bytes(out_rows));
++        if (c.is_measuring()) return;
++        kernels::dense::small_gemm_f32(y_final.data, out_rows, weights_->lm_head, logits_out,
++                                       head_ws.data, head_ws.bytes, facts(), paths(), c.stream);
++        if (key.head_kind == StepHeadKind::pruned_argmax) {
++            const kernels::head::Workspace hws{st.head_scratch, st.head_scratch_bytes,
++                                               st.head_counters, st.head_counter_bytes};
++            kernels::head::argmax(logits_out, out_rows, vocab, vocab, st.dev_argmax, hws,
++                                  c.stream);
++            return;
++        }
++        kernels::head::dense_topk(logits_out, out_rows, vocab, vocab, k_graph_top_k,
++                                  st.dev_topk_ids, st.dev_topk_vals, topk_ws.data, topk_ws.bytes,
++                                  c.stream);
++        kernels::head::apply_logit_softcap(
++            st.dev_topk_vals,
++            static_cast<std::size_t>(out_rows) * static_cast<std::size_t>(k_graph_top_k),
++            arch.output_multiplier, arch.final_logit_softcapping, c.stream);
++        return;
++    }
++
+     if (key.head_kind == StepHeadKind::pruned_argmax) {
+         if (!c.is_measuring()) {
+             for (int r0 = 0; r0 < out_rows; r0 += kernels::head::pruned::k_max_rows) {
+@@ -1386,9 +1429,8 @@ void Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
+     if (rec_taps && !warm_solo(1, def_head, StepKind::linear_decode, false, false, true)) return;
+     if (has_pruned && rec_taps && state_->dev_tree_spec != nullptr) {
+         for (int tr : {16, 12, 8}) {
+-            if (!warm_solo(tr, StepHeadKind::pruned_argmax, StepKind::wide_verify, true, true,
+-                           true)) {
+-                return;
++            for (StepHeadKind hk : {StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
++                if (!warm_solo(tr, hk, StepKind::wide_verify, true, true, true)) return;
+             }
+         }
+     }
+diff --git a/src/models/muse_glimmer/internal.h b/src/models/muse_glimmer/internal.h
+index 631b488..907b616 100644
+--- a/src/models/muse_glimmer/internal.h
++++ b/src/models/muse_glimmer/internal.h
+@@ -182,6 +182,7 @@ struct BlockWeights {
+     const float* post_ffn_norm = nullptr;
+ 
+     weights::Dense qkvg{};
++    weights::Dense qkg{};
+     weights::Dense w_q{};
+     weights::Dense w_k{};
+     weights::Dense w_v{};
+diff --git a/src/models/muse_glimmer/load.cpp b/src/models/muse_glimmer/load.cpp
+index 9468f3b..c25c438 100644
+--- a/src/models/muse_glimmer/load.cpp
++++ b/src/models/muse_glimmer/load.cpp
+@@ -786,7 +786,9 @@ class Loader {
+         for (int l = 0; l < n; ++l) {
+             const BlockWeights& b = w.blocks[static_cast<std::size_t>(l)];
+             p.wproj[static_cast<std::size_t>(l)] =
+-                b.qkvg.data != nullptr ? b.qkvg.format : b.w_q.format;
++                b.qkvg.data != nullptr  ? b.qkvg.format
++                : b.qkg.data != nullptr ? b.qkg.format
++                                        : b.w_q.format;
+             p.wo[static_cast<std::size_t>(l)] = b.o_proj.format;
+         }
+         p.head = w.lm_head.format;
+@@ -1064,7 +1066,9 @@ std::unique_ptr<Weights> Runtime::load_weights_impl() {
+             ld.resolve_layer_tensor(l, "self_attn.v_proj.weight", "attn_v.weight"),
+             ld.resolve_layer_tensor(l, "self_attn.gate_proj.weight", "attn_gate.weight"),
+         };
+-        if (all_fuse_qkvg && ld.can_fuse_parts(qkvg_names, false)) {
++        const std::array<std::string, 3> qkg_names{qkvg_names[0], qkvg_names[1], qkvg_names[3]};
++        const bool fuse_per_layer = cfg_.loras.empty();
++        if ((all_fuse_qkvg || fuse_per_layer) && ld.can_fuse_parts(qkvg_names, false)) {
+             const std::array<int, 4> part_rows{w->arch.q_dim(), w->arch.kv_dim(), w->arch.kv_dim(),
+                                                w->arch.q_dim()};
+             blk.qkvg = ld.load_dense_stacked(qkvg_names, part_rows, w->arch.hidden, lp + "qkvg",
+@@ -1077,18 +1081,27 @@ std::unique_ptr<Weights> Runtime::load_weights_impl() {
+             }
+             const std::array<int, 1> q_r{w->arch.q_dim()};
+             const std::array<int, 1> kv_r{w->arch.kv_dim()};
+-            blk.w_q = ld.load_dense_stacked(std::span<const std::string>(&qkvg_names[0], 1), q_r,
+-                                            w->arch.hidden, lp + "q_proj",
+-                                            weights::Nvfp4ActMode::a16_only, true, float_target);
+-            blk.w_k = ld.load_dense_stacked(std::span<const std::string>(&qkvg_names[1], 1), kv_r,
+-                                            w->arch.hidden, lp + "k_proj",
+-                                            weights::Nvfp4ActMode::a16_only, true, float_target);
++            const bool fuse_qkg = fuse_per_layer && ld.can_fuse_parts(qkg_names, false);
++            if (fuse_qkg) {
++                const std::array<int, 3> qkg_rows{w->arch.q_dim(), w->arch.kv_dim(),
++                                                  w->arch.q_dim()};
++                blk.qkg = ld.load_dense_stacked(qkg_names, qkg_rows, w->arch.hidden, lp + "qkg",
++                                                weights::Nvfp4ActMode::a16_only, true,
++                                                float_target);
++            } else {
++                blk.w_q = ld.load_dense_stacked(
++                    std::span<const std::string>(&qkvg_names[0], 1), q_r, w->arch.hidden,
++                    lp + "q_proj", weights::Nvfp4ActMode::a16_only, true, float_target);
++                blk.w_k = ld.load_dense_stacked(
++                    std::span<const std::string>(&qkvg_names[1], 1), kv_r, w->arch.hidden,
++                    lp + "k_proj", weights::Nvfp4ActMode::a16_only, true, float_target);
++                blk.w_gate = ld.load_dense_stacked(
++                    std::span<const std::string>(&qkvg_names[3], 1), q_r, w->arch.hidden,
++                    lp + "gate_proj", weights::Nvfp4ActMode::a16_only, true, float_target);
++            }
+             blk.w_v = ld.load_dense_stacked(std::span<const std::string>(&qkvg_names[2], 1), kv_r,
+                                             w->arch.hidden, lp + "v_proj",
+                                             weights::Nvfp4ActMode::a16_only, true, float_target);
+-            blk.w_gate = ld.load_dense_stacked(std::span<const std::string>(&qkvg_names[3], 1), q_r,
+-                                               w->arch.hidden, lp + "gate_proj",
+-                                               weights::Nvfp4ActMode::a16_only, true, float_target);
+         }
+ 
+         const std::array<std::string, 1> o_names{
+diff --git a/src/models/muse_glimmer/prompt.cpp b/src/models/muse_glimmer/prompt.cpp
+index 5d40b8e..5e0214e 100644
+--- a/src/models/muse_glimmer/prompt.cpp
++++ b/src/models/muse_glimmer/prompt.cpp
+@@ -47,7 +47,7 @@ const text::ChatDialect& chat_dialect() noexcept {
+         .tool_framing = text::ToolFraming::inline_xml,
+         .tool_args_sep = {},
+         .tool_call_id_sep = {},
+-        .thinking_channel_alt = "commentary",
++        .text_channel_alt = "commentary",
+         .recipient_prefix = k_recipient_prefix,
+         .message_sep = k_message_token,
+         .header_modifier_prefix = " constrain=",
+diff --git a/src/models/muse_glimmer/spec.cpp b/src/models/muse_glimmer/spec.cpp
+index 7abb223..e130bf6 100644
+--- a/src/models/muse_glimmer/spec.cpp
++++ b/src/models/muse_glimmer/spec.cpp
+@@ -115,11 +115,16 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
+     };
+ 
+     const bool use_taps = (num_taps_ > 0 && st.dev_taps != nullptr);
++    const bool sampled = sampling.temperature > 0.0f;
++    constexpr int k_topk_stride = kernels::head::pruned::k_max_top_k;
+     const bool tree_hw_ready =
+-        use_taps && drafter.supports_tree_mode() && sampling.temperature <= 0.0f &&
+-        !modifier.is_active() && (constraint == nullptr || !constraint->is_active()) &&
+-        st.pruned_unembed.ready && !weights_->embed_on_host && st.dev_tree_spec != nullptr &&
++        use_taps && drafter.supports_tree_mode() &&
++        (!sampled || (sp.top_k >= 1 && sp.top_k <= k_topk_stride)) &&
++        !modifier.is_active() && st.pruned_unembed.ready && !weights_->embed_on_host && st.dev_tree_spec != nullptr &&
+         st.dev_tree_commit != nullptr && st.dev_tree_emitted != nullptr;
++    auto tree_ready_now = [&]() noexcept {
++        return tree_hw_ready && (constraint == nullptr || !constraint->is_active());
++    };
+     struct TreeModeResetGuard {
+         draft::Drafter& d;
+         bool active = false;
+@@ -128,7 +133,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
+         }
+     } tree_mode_guard{drafter, use_taps};
+     auto target_tree_nodes_for = [&](int rem_tokens, int verify_nodes) noexcept -> int {
+-        if (!tree_hw_ready) return 0;
++        if (!tree_ready_now()) return 0;
+         const int cap = std::min({k_max_decode_m, verify_nodes, rem_tokens});
+         if (cap >= 16) return 16;
+         if (cap >= 12) return 12;
+@@ -139,7 +144,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
+     bool tree_enabled = false;
+     int configured_tree_nodes = 0;
+     auto sync_tree_mode = [&](int target_nodes) noexcept {
+-        const bool want = tree_hw_ready && target_nodes >= 8;
++        const bool want = tree_ready_now() && target_nodes >= 8;
+         const int next_nodes = want ? target_nodes : 0;
+         if (tree_configured && want == tree_enabled && next_nodes == configured_tree_nodes) return;
+         tree_configured = true;
+@@ -149,7 +154,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
+             .enabled = want,
+             .target_nodes = configured_tree_nodes,
+             .evict_nodes = 0,
+-            .temp = want ? 1.0f : 0.0f,
++            .temp = want ? 1.6f : 0.0f,
+             .depth_decay = 1.0f,
+             .max_width = 4,
+         });
+@@ -264,7 +269,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
+                     drafter.propose(anchor, pos, sampling.temperature, rng.seed + rng.counter, s);
+                 prop_tree_nodes = configured_tree_nodes;
+             }
+-            if (tree_hw_ready && prop.tree_spec_dev != nullptr && prop_tree_nodes >= 8 &&
++            if (tree_ready_now() && prop.tree_spec_dev != nullptr && prop_tree_nodes >= 8 &&
+                 max_verify >= prop_tree_nodes) {
+                 is_tree = true;
+                 k_draft = prop_tree_nodes - 1;
+@@ -346,7 +351,9 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
+         StepGraphKey key{};
+         key.bucket_rows = static_cast<uint8_t>(m);
+         key.bucket_slots = 1;
+-        key.head_kind = fast_greedy_verify ? StepHeadKind::pruned_argmax : StepHeadKind::dense_logits;
++        key.head_kind = fast_greedy_verify ? StepHeadKind::pruned_argmax
++                        : is_tree          ? StepHeadKind::pruned_topk
++                                           : StepHeadKind::dense_logits;
+         key.step_kind = m > 1 ? StepKind::wide_verify : StepKind::linear_decode;
+         key.flags = (bt != nullptr ? static_cast<uint16_t>(k_step_paged_kv) : uint16_t{0}) |
+                     (edit_plan_.is_active() ? static_cast<uint16_t>(k_step_has_edit) : uint16_t{0}) |
+@@ -369,8 +376,16 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
+         int32_t bonus_tok = 0;
+         kernels::TreeCommit round_swa_commit{};
+         if (is_tree) {
+-            kernels::head::verify_accept_tree_greedy(st.dev_argmax, st.dev_tree_spec, st.dev_accept,
+-                                                     st.dev_tree_commit, st.dev_tree_emitted, s);
++            if (sampled) {
++                kernels::head::verify_accept_tree_topk(
++                    st.dev_topk_ids, st.dev_topk_vals, sp.top_k, st.dev_tree_spec, sp, rng.seed,
++                    rng.counter, st.dev_accept, st.dev_tree_commit, st.dev_tree_emitted, s,
++                    k_topk_stride);
++            } else {
++                kernels::head::verify_accept_tree_greedy(st.dev_argmax, st.dev_tree_spec,
++                                                         st.dev_accept, st.dev_tree_commit,
++                                                         st.dev_tree_emitted, s);
++            }
+             if (st.num_full > 0) {
+                 kernels::attn::GqaCompactKv ck{
+                     .format = st.kv_fmt,
+@@ -405,6 +420,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
+             cuda::sync_download(s);
+             accepted_drafts = std::clamp(st.host_accept_pinned->accepted, 0, m - 1);
+             bonus_tok = st.host_accept_pinned->next;
++            if (sampled) rng.counter += static_cast<uint64_t>(accepted_drafts + 1);
+             round_swa_commit = *st.host_tree_commit_pinned;
+             for (int i = 0; i < accepted_drafts; ++i) {
+                 const int32_t dt = st.host_tree_emitted_pinned[i];
+diff --git a/src/serve/chat.cpp b/src/serve/chat.cpp
+index e0a7091..9123201 100644
+--- a/src/serve/chat.cpp
++++ b/src/serve/chat.cpp
+@@ -703,7 +703,8 @@ bool ChatService::parse_protocol_request(
+         std::shared_ptr<TokenConstraint> inner;
+         if (parsed.response_format.is_constrained()) {
+             inner = lease->grammar.create_constraint(parsed.response_format, parsed.prefill_ids);
+-        } else if (parsed.tool_choice.is_constrained()) {
++        } else if (parsed.tool_choice.is_constrained() ||
++                   (structured_outputs_ && parsed.tools.is_array() && !parsed.tools.empty())) {
+             inner = lease->grammar.create_tool_constraint(
+                 parsed.tool_choice, parsed.tools, parsed.parallel_tool_calls,
+                 parsed.enable_thinking, parsed.prefill_ids);
+diff --git a/src/text/chat.h b/src/text/chat.h
+index 22f12fa..cdcb610 100644
+--- a/src/text/chat.h
++++ b/src/text/chat.h
+@@ -106,6 +106,7 @@ struct ChatDialect {
+     std::string_view tool_call_id_sep{};
+ 
+     std::string_view thinking_channel_alt{};
++    std::string_view text_channel_alt{};
+     std::string_view recipient_prefix{};
+     std::string_view message_sep{};
+     std::string_view header_modifier_prefix{};
+diff --git a/src/text/chat_frame.cpp b/src/text/chat_frame.cpp
+index b648b8b..cd9156a 100644
+--- a/src/text/chat_frame.cpp
++++ b/src/text/chat_frame.cpp
+@@ -634,7 +634,8 @@ void RecipientFramer::commit_header(const FrameSink& sink) {
+     }
+     is_after_word_char_ = false;
+     const ChatDialect& d = fmt_->dialect;
+-    if (!d.text_channel.empty() && recipient == d.text_channel) {
++    if ((!d.text_channel.empty() && recipient == d.text_channel) ||
++        (!d.text_channel_alt.empty() && recipient == d.text_channel_alt)) {
+         state_ = State::body_content;
+     } else if ((!d.thinking_channel.empty() && recipient == d.thinking_channel) ||
+                (!d.thinking_channel_alt.empty() && recipient == d.thinking_channel_alt)) {
+diff --git a/src/text/grammar.cpp b/src/text/grammar.cpp
+index 4fcf0f2..2801084 100644
+--- a/src/text/grammar.cpp
++++ b/src/text/grammar.cpp
+@@ -363,6 +363,36 @@ std::string build_tag_tool_ebnf(const std::vector<ToolEntry>& tools,
+     return ebnf;
+ }
+ 
++bool supports_auto_tool_grammar(const ChatDialect& dialect) {
++    return dialect.tool_framing == ToolFraming::inline_xml && dialect.tag_tools.active() &&
++           dialect.tool_open.ends_with('>') && !dialect.recipient_prefix.empty() &&
++           !dialect.turn_open.empty() && !dialect.message_sep.empty();
++}
++
++std::string build_auto_tag_tool_ebnf(const std::vector<ToolEntry>& tools,
++                                     const ChatFormat::GrammarSpec& spec,
++                                     bool parallel_tool_calls) {
++    const TagToolSpec& ts = spec.tag_tools;
++    std::string ebnf = "root ::= \">\" ws call ";
++    if (parallel_tool_calls) ebnf += "(ws call)* ";
++    ebnf += "ws " + escape_ebnf_literal(spec.tool_close) + "\n";
++    ebnf += "call ::= " + escape_ebnf_literal(ts.invoke_open) + " fn_name " +
++            escape_ebnf_literal(ts.invoke_name_close) + " ws (param ws)* " +
++            escape_ebnf_literal(ts.invoke_close) + "\n";
++    ebnf += "fn_name ::= ";
++    for (std::size_t i = 0; i < tools.size(); ++i) {
++        if (i > 0) ebnf += " | ";
++        ebnf += escape_ebnf_literal(tools[i].name);
++    }
++    ebnf += "\nparam ::= " + escape_ebnf_literal(ts.param_open) + " param_name " +
++            escape_ebnf_literal(ts.param_name_close) + " param_val " +
++            escape_ebnf_literal(ts.param_close) + "\n";
++    ebnf += "param_name ::= [^\"<>\\n]+\n";
++    ebnf += "param_val ::= " + build_not_containing_rule(ts.param_close) + "\n";
++    ebnf += "ws ::= [ \\n\\r\\t]{0,4}\n";
++    return ebnf;
++}
++
+ nlohmann::ordered_json normalize_tool_args_schema(const ToolEntry& tool) {
+     nlohmann::ordered_json args_schema = tool.parameters;
+     if (!args_schema.is_object() || args_schema.empty()) {
+@@ -428,6 +458,8 @@ struct ConstraintConfig {
+     int32_t turn_open_token = -1;
+     int32_t think_open_token = -1;
+     int32_t tool_channel_token = -1;
++    int32_t arm_token = -1;
++    int32_t body_token = -1;
+ };
+ 
+ class GrammarConstraint final : public TokenConstraint {
+@@ -449,8 +481,12 @@ class GrammarConstraint final : public TokenConstraint {
+           allow_trailing_after_done_(cfg.allow_trailing_after_done),
+           turn_open_token_(cfg.turn_open_token),
+           think_open_token_(cfg.think_open_token),
+-          tool_channel_token_(cfg.tool_channel_token) {
+-        if (cfg.allow_think_turn) {
++          tool_channel_token_(cfg.tool_channel_token),
++          arm_token_(cfg.arm_token),
++          body_token_(cfg.body_token) {
++        if (arm_token_ >= 0) {
++            phase_ = Phase::armed_header;
++        } else if (cfg.allow_think_turn) {
+             phase_ = Phase::choose_turn_open;
+         } else if (cfg.allow_optional_think && think_open_token_ >= 0) {
+             phase_ = Phase::optional_think;
+@@ -466,16 +502,21 @@ class GrammarConstraint final : public TokenConstraint {
+     bool is_active() const noexcept override {
+         return phase_ == Phase::choose_turn_open || phase_ == Phase::choose_turn_channel ||
+                phase_ == Phase::optional_think || phase_ == Phase::forcing_prefix ||
+-               phase_ == Phase::active || phase_ == Phase::forcing_stop;
++               phase_ == Phase::active || phase_ == Phase::forcing_stop || is_armed();
+     }
+ 
+     bool may_activate_mid_round() const noexcept override {
++        if (arm_token_ >= 0) return false;
+         return phase_ == Phase::dormant || phase_ == Phase::optional_think;
+     }
+ 
+     bool fill_bitmask(uint32_t* dst_words, int word_count) override {
+         SEPPIA_CHECK(dst_words != nullptr && word_count >= bitmask_words_,
+                      "grammar: bitmask buffer too small");
++        if (is_armed()) {
++            set_all_valid_tokens(dst_words, word_count, vocab_size_);
++            return true;
++        }
+         if (phase_ == Phase::dormant || phase_ == Phase::done) return false;
+         if (phase_ == Phase::choose_turn_open) {
+             const int32_t allowed[1] = {turn_open_token_};
+@@ -513,6 +554,7 @@ class GrammarConstraint final : public TokenConstraint {
+     }
+ 
+     bool try_accept(int32_t token) override {
++        if (arm_token_ >= 0) return accept_auto(token);
+         if (phase_ == Phase::choose_turn_open) {
+             if (token != turn_open_token_) return false;
+             history_.push_back(Step{phase_, prefix_pos_, trigger_pos_, alt_trigger_pos_, false});
+@@ -648,6 +690,8 @@ class GrammarConstraint final : public TokenConstraint {
+         forcing_prefix,
+         active,
+         forcing_stop,
++        armed_header,
++        armed_body,
+         done,
+     };
+ 
+@@ -659,6 +703,32 @@ class GrammarConstraint final : public TokenConstraint {
+         bool matcher_advanced = false;
+     };
+ 
++    bool is_armed() const noexcept {
++        return phase_ == Phase::armed_header || phase_ == Phase::armed_body;
++    }
++
++    bool accept_auto(int32_t token) {
++        Step step{phase_, prefix_pos_, trigger_pos_, alt_trigger_pos_, false};
++        if (phase_ == Phase::active) {
++            if (matcher_.IsTerminated() || !matcher_.AcceptToken(token)) return false;
++            step.matcher_advanced = true;
++            if (matcher_.IsCompleted()) phase_ = Phase::done;
++        } else if (phase_ != Phase::done) {
++            trigger_pos_ = advance_kmp(trigger_sequence_, trigger_lps_, trigger_pos_, token);
++            if (trigger_pos_ == trigger_sequence_.size()) {
++                phase_ = Phase::active;
++            } else if (token == arm_token_) {
++                phase_ = Phase::armed_header;
++            } else if (phase_ == Phase::armed_header && token == body_token_) {
++                phase_ = Phase::armed_body;
++            } else if (phase_ == Phase::armed_body && trigger_pos_ == 0) {
++                phase_ = Phase::dormant;
++            }
++        }
++        history_.push_back(step);
++        return true;
++    }
++
+     xgrammar::GrammarMatcher matcher_;
+     int vocab_size_ = 0;
+     int bitmask_words_ = 0;
+@@ -677,6 +747,8 @@ class GrammarConstraint final : public TokenConstraint {
+     int32_t turn_open_token_ = -1;
+     int32_t think_open_token_ = -1;
+     int32_t tool_channel_token_ = -1;
++    int32_t arm_token_ = -1;
++    int32_t body_token_ = -1;
+     Phase phase_ = Phase::dormant;
+     std::vector<Step> history_;
+ };
+@@ -1522,9 +1594,13 @@ std::shared_ptr<TokenConstraint> GrammarEngine::create_constraint(
+ std::shared_ptr<TokenConstraint> GrammarEngine::create_tool_constraint(
+     const ToolChoice& choice, const nlohmann::ordered_json& tools, bool parallel_tool_calls,
+     bool enable_thinking, std::span<const int32_t> prefill_ids) {
+-    if (!choice.is_constrained()) return nullptr;
++    const bool auto_mode = choice.kind == ToolChoiceKind::auto_mode;
++    if (!choice.is_constrained() && !(auto_mode && supports_auto_tool_grammar(fmt_.dialect()))) {
++        return nullptr;
++    }
+ 
+     const std::vector<ToolEntry> allowed = select_allowed_tools(choice, tools);
++    if (auto_mode && allowed.empty()) return nullptr;
+     if (allowed.empty()) {
+         throw GrammarError("tool_choice requires at least one matching function in tools");
+     }
+@@ -1606,7 +1682,9 @@ std::shared_ptr<TokenConstraint> GrammarEngine::create_tool_constraint(
+         if (spec.tool_framing == ToolFraming::inline_xml) {
+             const bool has_special_tags =
+                 spec.tool_open_token.has_value() && spec.tool_close_token.has_value();
+-            const std::string ebnf = build_tag_tool_ebnf(allowed, spec, !has_special_tags);
++            const std::string ebnf =
++                auto_mode ? build_auto_tag_tool_ebnf(allowed, spec, parallel_tool_calls)
++                          : build_tag_tool_ebnf(allowed, spec, !has_special_tags);
+             const std::size_t shard_idx =
+                 static_cast<std::size_t>(math::fnv1a64(ebnf.data(), ebnf.size()) %
+                                          static_cast<uint64_t>(k_compiler_shards));
+@@ -1649,6 +1727,17 @@ std::shared_ptr<TokenConstraint> GrammarEngine::create_tool_constraint(
+     cfg.force_hard_stop_after_soft = !parallel_tool_calls;
+     cfg.allow_trailing_after_done = parallel_tool_calls;
+ 
++    if (auto_mode) {
++        const ChatDialect& dialect = fmt_.dialect();
++        cfg.override_stop_tokens =
++            std::vector<int>(spec.hard_stop_ids.begin(), spec.hard_stop_ids.end());
++        cfg.trigger_sequence = fmt_.tokenizer().encode(
++            spec.tool_open.substr(0, spec.tool_open.size() - 1), false);
++        cfg.arm_token = fmt_.tokenizer().encode(dialect.turn_open, true).front();
++        cfg.body_token = fmt_.tokenizer().encode(dialect.message_sep, true).front();
++        return std::make_shared<GrammarConstraint>(compiled, std::move(cfg));
++    }
++
+     if (spec.tool_framing == ToolFraming::inline_xml) {
+         if (spec.think_close_token.has_value()) {
+             cfg.trigger_sequence = {*spec.think_close_token};
+diff --git a/tests/l0/dflash2_kernels.cpp b/tests/l0/dflash2_kernels.cpp
+index d9c5499..28a125e 100644
+--- a/tests/l0/dflash2_kernels.cpp
++++ b/tests/l0/dflash2_kernels.cpp
+@@ -674,6 +674,33 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
+         return out;
+     };
+ 
++    {
++        draft::Settings s{};
++        s.weights_path = tmp.path();
++        s.weight_format = weights::DenseFormat::bf16;
++        s.host_codebooks = false;
++        DFlash2 df(s, ctx.facts, true, tmp.path(), shared, 64, ctx.stream.get());
++        const auto read_ring = [&] {
++            std::vector<std::byte> bytes(df.kv_ring_bytes());
++            df.save_checkpoint(ctx.stream.get());
++            ctx.sync();
++            CUDA_CHECK(cudaMemcpy(bytes.data(), df.checkpoint_read_spans().front().ptr, bytes.size(),
++                                  cudaMemcpyDeviceToHost));
++            return bytes;
++        };
++        df.reset(ctx.stream.get());
++        const auto empty_ring = read_ring();
++        df.note_prompt(prompt_toks, taps_d.get(), 0, ctx.stream.get());
++        const auto prompt_ring = read_ring();
++        SEPPIA_TEST_CHECK(prompt_ring != empty_ring);
++        df.save_slot_context(0, 11, ctx.stream.get());
++        df.reset_slot(0, ctx.stream.get());
++        SEPPIA_TEST_CHECK(!df.restore_slot_context(0, 12, 4, ctx.stream.get()));
++        SEPPIA_TEST_CHECK(read_ring() == empty_ring);
++        SEPPIA_TEST_CHECK(df.restore_slot_context(0, 11, 4, ctx.stream.get()));
++        SEPPIA_TEST_CHECK(read_ring() == prompt_ring);
++    }
++
+     std::size_t vram_i8_heap = 0;
+     ProposeOut vram_i8_out{};
+     for (weights::DenseFormat fmt : {weights::DenseFormat::bf16, weights::DenseFormat::int8, weights::DenseFormat::int4}) {
+diff --git a/tests/l0/kernels_dense_gemv.cpp b/tests/l0/kernels_dense_gemv.cpp
+index 44eb5a7..3551318 100644
+--- a/tests/l0/kernels_dense_gemv.cpp
++++ b/tests/l0/kernels_dense_gemv.cpp
+@@ -1347,6 +1347,31 @@ bool test_s8tc_16x32(const GpuContext& ctx, Rng& rng) {
+         }
+     }
+ 
++    for (F fmt : {F::q4_k, F::q6_k}) {
++        for (const auto [rows, cols] : {std::pair{1040, 6656}, std::pair{4096, 768}}) {
++            const DenseMat raw = make_dense(rng, rows, cols, fmt, 0.02);
++            DeviceArray<uint8_t> tiles;
++            const weights::Dense w_s8 = repack_s8tc(ctx, raw, tiles);
++            for (int m : {9, 16, 21, 32}) {
++                const std::vector<float> x = randn_bf16(rng, sz(m, cols), 0.5);
++                const std::vector<double> ref = matvec_ref(raw, x, m);
++                DeviceArray<uint16_t> dx(to_bf16(x)), y(sz(m, rows));
++                DeviceArray<float> y_f32(sz(m, rows));
++                const std::size_t ws_b = dense::small_gemm_q8_scratch_bytes(m, cols);
++                DeviceArray<uint8_t> ws(ws_b);
++                y.poison_nan(s);
++                y_f32.poison_nan(s);
++                dense::small_gemm_bf16(dx.get(), m, cols, w_s8, y.get(), ws.get(), ws_b, false, ctx.facts, ctx.paths, s);
++                dense::small_gemm_f32(dx.get(), m, w_s8, y_f32.get(), ws.get(), ws_b, ctx.facts, ctx.paths, s);
++                ctx.sync();
++                char tag[96];
++                std::snprintf(tag, sizeof(tag), "s8tc rowtile fmt=%d [%d,%d] M=%d", static_cast<int>(fmt), rows, cols, m);
++                ok &= check_dp4a_parity(tag, bf16_download(y), ref);
++                ok &= check_dp4a_parity(tag, y_f32.download(), ref);
++            }
++        }
++    }
++
+     {
+         const DenseMat raw_q3 = make_dense(rng, 2048, 2048, F::q3_k, 0.03);
+         DeviceArray<uint8_t> tiles;
+diff --git a/tests/l0/kernels_head_sample.cpp b/tests/l0/kernels_head_sample.cpp
+index 5032142..5cd7f91 100644
+--- a/tests/l0/kernels_head_sample.cpp
++++ b/tests/l0/kernels_head_sample.cpp
+@@ -1781,6 +1781,40 @@ bool test_verify_accept_64_rows_and_tree(GpuContext& ctx) {
+     return ok;
+ }
+ 
++bool test_dense_topk(const GpuContext& ctx, Rng& rng) {
++    constexpr int rows = 16, vocab = 50004, top_k = 64;
++    std::vector<float> logits = randn(rng, sz(rows, vocab), 3.0);
++    for (int i = 0; i < 300; ++i) logits[sz(3, vocab) + sz(i * 97)] = 25.0f;
++    for (int i = 0; i < vocab; ++i) logits[sz(5, vocab) + sz(i)] = -1.0f - 0.001f * static_cast<float>(i);
++    for (int i = 0; i < top_k; ++i) logits[sz(7, vocab) + sz(11 + i * 4096 % vocab)] = 30.0f + static_cast<float>(i);
++
++    DeviceArray<float> d_logits(logits), d_vals(sz(rows, top_k));
++    DeviceArray<int32_t> d_ids(sz(rows, top_k));
++    const std::size_t ws_bytes = head::dense_topk_scratch_bytes(rows);
++    DeviceArray<uint8_t> ws(ws_bytes);
++    head::dense_topk(d_logits.get(), rows, vocab, vocab, top_k, d_ids.get(), d_vals.get(), ws.get(),
++                     ws_bytes, ctx.stream.get());
++    ctx.sync();
++    const auto ids = d_ids.download();
++    const auto vals = d_vals.download();
++
++    bool ok = true;
++    for (int r = 0; r < rows; ++r) {
++        const float* row = logits.data() + sz(r, vocab);
++        std::vector<int32_t> order(vocab);
++        std::iota(order.begin(), order.end(), 0);
++        std::partial_sort(order.begin(), order.begin() + top_k, order.end(), [&](int a, int b) {
++            return row[a] > row[b] || (row[a] == row[b] && a < b);
++        });
++        for (int k = 0; k < top_k; ++k) {
++            ok &= ids[sz(r, top_k) + sz(k)] == order[sz(k)] &&
++                  vals[sz(r, top_k) + sz(k)] == row[order[sz(k)]];
++        }
++    }
++    std::printf("%s dense_topk\n", ok ? "PASS" : "FAIL");
++    return ok;
++}
++
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
+@@ -1810,6 +1844,7 @@ int main(int argc, char** argv) {
+         ok &= test_sample_slots_fast_65k_graph(ctx);
+         ok &= test_v26_all_zero_bitmask_and_padded_vocab_poison(ctx);
+         ok &= test_verify_accept_64_rows_and_tree(ctx);
++        ok &= test_dense_topk(ctx, rng);
+         SEPPIA_TEST_CHECK(ok);
+     });
+ }
