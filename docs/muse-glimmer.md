@@ -111,7 +111,7 @@ The Heretic weights garbled tool calls in both engines. When output looks corrup
 | Claude Code | 12/13 | 170 s |
 | Codex | 11/13 | 236 s |
 
-One task is a trap with a contradictory test. Separately, the model hacked contradictory tests every time it met one.
+One task is a trap with a contradictory test, and only the Pi run handled it correctly. Without it the four harnesses passed 47 of 48.
 
 ### Fidelity against llama.cpp
 
