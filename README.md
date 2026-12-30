@@ -1,6 +1,7 @@
 # Muse Glimmer 1.5
 
 RTX 3090 setup for Muse Glimmer 1.5 30B abliterated INT4, served by QEngine with an INT4 assistant.
+Key things that helped: `gpu-unlock`, custom kernels, custom patched inference engines, and hill-climbing w. Opus 5.6 and 6.3 Astra
 
 ## Runtime
 
