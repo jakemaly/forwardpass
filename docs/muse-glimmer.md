@@ -2,6 +2,77 @@
 
 Measurements from December 2026. Raw files are in [`muse/`](../muse/). Numbers come from different suites, so compare within a table, not across tables.
 
+## QEngine and OpenCode 2.7.0 · December 29, 2026
+
+The live endpoint serves Muse Glimmer 1.5 30B abliterated INT4 on one RTX 3090. [QEngine](https://github.com/bpx03/QEngine/tree/f74809090e9e000db07043d25135a98cf2bcd2be) uses the INT4 assistant, eight slots, a 262,144-token limit per conversation, one prompt round and 2,048-token prefill chunks. The [local patch](../muse/qengine/glimmer.patch) preserves literal `<|` text. The gateway admits six active or pending requests. The agent harness kept the previous 131,072-token context budget, 32,000-token output limit and `xhigh` reasoning effort.
+
+### One request at a time
+
+| Measure | Seppia 0.8.3 | QEngine |
+|---|---:|---:|
+| Median across 16 prompts, tok/s | 189.4 | 286.6 |
+| Total output divided by total decode time, tok/s | 156.9 | 206.4 |
+| Exact LRU cache edits | 3/3 | 5/5 |
+
+The first row takes the median for each prompt, then the median of those 16 rates. Seppia had three passes and QEngine had five. The five individual QEngine suite medians ranged from 195.7 to 287.4 tok/s. Disk contention was highest at the start. All 80 requests produced visible content. The ten long generations hit their 1,024-token cap. Only the deterministic edit has an exact correctness check. These are historical comparisons between deployed configurations.
+
+### Reading new source code
+
+| New tokens | Prefill tok/s, median (range) | Median first token | Median decode tok/s |
+|---|---:|---:|---:|
+| 3,071–3,431 | 3,714 (3,594–3,782) | 0.9 s | 368 |
+| 9,827–10,612 | 3,640 (3,623–3,643) | 2.8 s | 233 |
+| 30,764–32,303 | 3,437 (3,436–3,444) | 9.3 s | 188 |
+| 62,474–63,838 | 3,198 (3,194–3,200) | 19.8 s | 152 |
+| 71,790–73,347 | 3,157 (3,017–3,159) | 22.8 s | 157 |
+
+Three shuffled Pier source prompts per size, each with a distinct prefix and 1,024 output tokens. Prefill excludes 46–146 reused template tokens. For the two closest long prompts, total input lengths matched the [Seppia runs](../muse/deepswe/speed.jsonl) within one token. QEngine read them at 3,017 and 3,157 tok/s versus 1,326 and 1,314 tok/s. The GPU was already loaded.
+
+
+### Five concurrent OpenCode agents on DeepSWE v1.1
+
+| Same ten tasks, one attempt each | Seppia + 1.19.6 | QEngine + 1.19.6 | QEngine + 2.7.0 |
+|---|---:|---:|---:|
+| Passing patches | 5 | 4 | 7 |
+| Unattended passes | 5 | 4 | 6 |
+| Mean agent minutes per task | 11.71 | 8.14 | 12.90 |
+| Batch minutes including grading | Separate runs | 19.48 | 32.31 |
+| All generated tok/s over batch | — | 338.0 | 317.0 |
+| Excluding reasoning, tok/s over batch | — | 147.6 | 121.3 |
+| Generated tokens | 419,036 | 395,083 | 614,367 |
+| Reasoning tokens | 230,587 | 222,510 | 379,286 |
+| Uncached input tokens | 1,726,434 | 1,013,444 | 1,368,064 |
+| Prompt cache hit rate | 95.59% | 97.18% | 97.46% |
+
+The new run produced more passing patches but took 66% longer. The observed rates were 13.0 passing patches per hour including SQLite, 11.1 counting only unattended passes over the same elapsed time and 12.3 in the earlier QEngine batch. The ranking depends on how SQLite is counted. With one run on ten selected tasks, there is no clear winner for unattended throughput.
+
+The historical subset selected five Seppia passes and five failures from tasks that took 5–16 minutes, favoring small Docker images. All three runs used identical task checksums and original graders. The earlier QEngine batch used a direct connection. The new one went through the live gateway. The comparison combines client, gateway, sampling and machine load. The full 113-task Seppia score below is historical.
+
+**Reliability.** Of 762 requests, seven received HTTP 429 when the gateway reached its six-request limit. Both affected agents resumed. Two of the 755 completions hit the 32,000-token cap, each with 31,997 reasoning tokens. Median engine time to first token was 0.126 s, p95 5.22 s. Summing tokens and dividing by summed per-request phase times gives 2,711 tok/s prefill and 100.2 tok/s decode. These times overlap across agents. Batch rates above use the first job start through the last grader finish.
+
+**SQLite.** OpenCode waited for an in-memory backup inside an open write transaction after committing its answer. I reproduced the hang and terminated that background experiment after 15 minutes. The patch before intervention and the graded artifact had identical SHA-256 `90db48ba89f0d91fe22ca1501df87e50e5547fb7b02bc216894a8d0e450789fb`. It passed 60 new and 1,038 regression tests. No model edits were made by the operator.
+
+**Failures.** Bandit missed one of 66 new tests. Termenv missed three of 35. Go-critic missed one of three and broke one of 16 regression tests. [Per-task results](../muse/qengine/tasks.json) include test counts and elapsed time.
+
+**Power.** The 3090 averaged 276 W and peaked at 68°C. Integrating 971 board-power samples gives 148.8 Wh for ten jobs, about $0.0022 per task at $0.15/kWh. This excludes the rest of the computer.
+
+
+### Reproduction and measurements
+
+[Measurements and scripts](../muse/qengine/) include the prompt fixtures, per-request counters and grader outcomes. The old Seppia and QEngine runs are labeled `seppia` and `q1`. The new gateway run is `q2`. Request logs omit prompt and response bodies.
+
+Run from `muse/qengine` with the gateway on localhost port 8003. Use [Pier](https://github.com/datacurve-ai/pier/tree/b26211ed2bbee6d145f6b8c5b80e39f18b296f08) for the source prompts.
+
+```bash
+python3 report.py
+python3 speed.py > new-speed.jsonl
+python3 cold.py /path/to/pier > new-cold.jsonl
+```
+
+For the agent test, use a fresh directory with the harness files and Docker. Check out [DeepSWE](https://github.com/datacurve-ai/deep-swe/tree/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea) as `tasks-repo`, install the pinned Pier checkout in `venv` and pull the images in column five of `tasks.tsv`. Compile `cc -O2 -static relay.c -o tools/relay` after creating `tools`. Place the Linux x64 binary from [OpenCode 2.7.0](https://github.com/anomalyco/opencode/releases/tag/v2.7.0) at `tools/opencode`. The release tarball SHA-256 was `da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60`. Run `bash run.sh` once. The harness runs five isolated workers with network access disabled and a local relay for inference. It appends to `requests.jsonl` and `results.jsonl`. The reported run used the existing local installs. A clean installation has not been tested.
+
+## Previous Seppia setup
+
 ## Setup
 
 | Part | Value |
@@ -191,5 +262,5 @@ With a dead fan, sustained load throttled the card. A root service ([gpu-governo
 ## Open items
 
 - Commit the engine patch and add a test for the commentary routing.
-- Try OpenCode 2 (2.6.7 is now installed). Every number above used 1.19.6 or earlier.
+- OpenCode 2 was tested in the QEngine update above. The Seppia measurements used 1.19.6 or earlier.
 - 32 GB more RAM and XMP are still to be installed.

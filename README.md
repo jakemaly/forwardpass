@@ -3,16 +3,19 @@ This repository documents the learning, design and evolution of an ongoing local
 
 ## Now: Muse Glimmer 1.5 30B on one RTX 3090
 
-An abliterated INT4 build of Muse Glimmer 1.5 30B, served by a patched [Seppia](https://github.com/sfumato-ai/seppia) 0.8.3 with a DFlash2 drafter. **[Full write-up](docs/muse-glimmer.md)** · [files](muse/)
+Muse Glimmer 1.5 30B abliterated INT4 runs on [QEngine](https://github.com/bpx03/QEngine) with an INT4 assistant. [Full report](docs/muse-glimmer.md) · [Benchmarks and raw counters](muse/qengine/)
 
 | Measure | Result |
-|---|---|
-| Decode, 16-task suite, single request | 189 tok/s median (121.8 on Seppia 0.8.0) |
-| Cold prefill, 3K to 73K tokens | about 1,300 to 1,600 tok/s |
-| Decode during real agent work | 86 tok/s average |
-| Context | 131,072 tokens, 3 batch slots |
-| Raw FP16 matrix throughput, GPU unlock | 72 to 128 TFLOP/s at 300 W |
-| DeepSWE v1.1, OpenCode, one attempt | 60/113 (53.1%), 54/113 with corrected graders |
+|---|---:|
+| Single-request decode, median of 16 prompts | 286.6 tok/s, previously 189.4 on Seppia 0.8.3 |
+| New source prefill at 63K | 3,198 tok/s |
+| Five OpenCode 2.7.0 agents, including setup and grading | 317 tok/s combined, 32.3 min for ten tasks |
+| DeepSWE v1.1, matched subset | 7/10 patches passed, 6 unattended |
+| Same tasks with QEngine and OpenCode 1.19.6 | 4/10 passed, 338 tok/s in 19.5 min |
+| Context and concurrency | 262,144 tokens per conversation, eight engine slots, six gateway requests |
+| GPU energy per task | 14.9 Wh, about $0.0022 at $0.15/kWh |
+
+One background SQLite experiment needed to be stopped after the agent committed its patch. The graded patch was unchanged. The earlier 113-task Seppia benchmark remains in the [historical results](docs/muse-glimmer.md#previous-seppia-setup).
 
 The sections below explain the basics. Their examples come from the earlier Qwen and Gemma setups, whose [units](systemd/) and [scripts](scripts/) are still here.
 
