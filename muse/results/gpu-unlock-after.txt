@@ -1,8 +1,0 @@
-2026-12-22T12:26:13-05:00
-7.0.0-48-generic
-power.limit [W], temperature.gpu, fan.speed [%]
-300.00 W, 43, 0 %
-FP16 FP32acc 8192 median=127.99 TFLOP/s range=127.97..129.06 checks=32/32
-BF16 FP32acc 8192 median=127.55 TFLOP/s range=114.50..127.84 checks=32/32
-power.limit [W], temperature.gpu, fan.speed [%]
-300.00 W, 50, 0 %
