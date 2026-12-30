@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+sock=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/qwen4-control.sock
+action=${1:-status}
+case "$action" in
+  status|sleep|wake|stop|start|seppia|tq) ;;
+  *) echo 'Usage: qwen4 {status|sleep|start|stop|wake|seppia [ctx] [drafter] [kv] [chunk]|tq [ctx] [method]}' >&2; exit 2 ;;
+esac
+if (( $# )); then shift; fi
+args=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@")
+exec curl --unix-socket "$sock" --max-time 540 --silent --show-error --fail-with-body \
+  -H 'Content-Type: application/json' -d "$args" "http://localhost/$action"

@@ -1,0 +1,15 @@
+[Unit]
+Description=Hold the RTX 3090 at a steady temperature by adjusting its power limit
+After=nvidia-persistenced.service hermes-3090-power.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStartPre=-/usr/sbin/modprobe nct6775
+ExecStart=/usr/bin/python3 -I -u /usr/local/lib/gpu-governor.py
+ExecStopPost=/usr/bin/python3 -I /usr/local/lib/gpu-governor.py restore
+Restart=always
+RestartSec=5
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

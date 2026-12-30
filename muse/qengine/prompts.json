@@ -1,0 +1,85 @@
+{
+  "tasks": [
+    [
+      "math",
+      "A batch of 48 jobs takes 3 workers 16 minutes. How many minutes with 8 identical workers? Give one sentence.",
+      0
+    ],
+    [
+      "sql",
+      "Write a PostgreSQL query for the top five customers by total amount from orders(customer_id,amount), breaking ties by customer_id. Return only SQL.",
+      0
+    ],
+    [
+      "explain",
+      "Explain how HTTP ETags save bandwidth in three sentences.",
+      0
+    ],
+    [
+      "debug",
+      "Why does list.append return None in Python? Give a short example.",
+      0
+    ],
+    [
+      "plan",
+      "In five bullets, plan the migration of a service from local files to SQLite.",
+      0
+    ],
+    [
+      "extract",
+      "Return only JSON with fields city, count, active. Ten customers in Boston. Account is active.",
+      0
+    ],
+    [
+      "code",
+      "Write a Python function to check balanced parentheses ignoring all other characters. Return only the function.",
+      0
+    ],
+    [
+      "summary",
+      "Summarize in one sentence: Our API latency doubled after a release. The team rolled back and latency recovered. Investigation traced the regression to an unindexed database query.",
+      0
+    ],
+    [
+      "sample",
+      "Give three ideas for a small command-line tool for programmers.",
+      1
+    ],
+    [
+      "edit",
+      "Fix the bug where a recently read key gets evicted early. Make the smallest possible edit. Return the complete corrected file only, no markdown.\nfrom collections import OrderedDict\n\nclass LRUCache:\n    def __init__(self, capacity):\n        if capacity <= 0:\n            raise ValueError(\"capacity must be positive\")\n        self.capacity = capacity\n        self.data = OrderedDict()\n\n    def get(self, key, default=None):\n        if key not in self.data:\n            return default\n        return self.data[key]\n\n    def put(self, key, value):\n        self.data[key] = value\n        self.data.move_to_end(key)\n        if len(self.data) > self.capacity:\n            self.data.popitem(last=False)\n\n    def __len__(self):\n        return len(self.data)",
+      0
+    ],
+    [
+      "code-t1",
+      "Write a Python function to check balanced parentheses ignoring all other characters. Return only the function.",
+      1
+    ],
+    [
+      "sql-t1",
+      "Write a PostgreSQL query for the top five customers by total amount from orders(customer_id,amount), breaking ties by customer_id. Return only SQL.",
+      1
+    ],
+    [
+      "edit-t1",
+      "Fix the bug where a recently read key gets evicted early. Make the smallest possible edit. Return the complete corrected file only, no markdown.\nfrom collections import OrderedDict\n\nclass LRUCache:\n    def __init__(self, capacity):\n        if capacity <= 0:\n            raise ValueError(\"capacity must be positive\")\n        self.capacity = capacity\n        self.data = OrderedDict()\n\n    def get(self, key, default=None):\n        if key not in self.data:\n            return default\n        return self.data[key]\n\n    def put(self, key, value):\n        self.data[key] = value\n        self.data.move_to_end(key)\n        if len(self.data) > self.capacity:\n            self.data.popitem(last=False)\n\n    def __len__(self):\n        return len(self.data)",
+      1
+    ],
+    [
+      "long",
+      "Write a complete Python module implementing a thread-safe TTL cache with type hints, a decorator, eviction and unit tests using unittest.",
+      0
+    ],
+    [
+      "long-t1",
+      "Write a complete Python module implementing a thread-safe TTL cache with type hints, a decorator, eviction and unit tests using unittest.",
+      1
+    ],
+    [
+      "prose",
+      "Explain to a new engineer how TCP congestion control works, in about 400 words.",
+      0
+    ]
+  ],
+  "expected": "from collections import OrderedDict\n\nclass LRUCache:\n    def __init__(self, capacity):\n        if capacity <= 0:\n            raise ValueError(\"capacity must be positive\")\n        self.capacity = capacity\n        self.data = OrderedDict()\n\n    def get(self, key, default=None):\n        if key not in self.data:\n            return default\n        self.data.move_to_end(key)\n        return self.data[key]\n\n    def put(self, key, value):\n        self.data[key] = value\n        self.data.move_to_end(key)\n        if len(self.data) > self.capacity:\n            self.data.popitem(last=False)\n\n    def __len__(self):\n        return len(self.data)"
+}

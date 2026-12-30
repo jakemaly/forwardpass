@@ -1,0 +1,14 @@
+diff --git a/server/formats/glimmer.py b/server/formats/glimmer.py
+index 6ee79d5..8f69954 100644
+--- a/server/formats/glimmer.py
++++ b/server/formats/glimmer.py
+@@ -290,3 +290,3 @@ def _escaped(x):
+     if isinstance(x, str):
+-        return x.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
++        return x.replace("<image>", "< image>").replace("<video>", "< video>")
+     if isinstance(x, dict):
+@@ -339,3 +339,3 @@ class GlimmerFormat(ChatFormat):
+         """Every message for itself, but for the end of a call in front of another message of the model"""
+-        if template == "bd8a3b7a6461795f":
++        if template in ("bd8a3b7a6461795f", "2a2dba29f0a61e2d"):
+             return Rule(dict.fromkeys(("bos_token", "current_date", "reasoning_effort", "response_format")))
