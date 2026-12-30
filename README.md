@@ -10,12 +10,12 @@ Muse Glimmer 1.5 30B abliterated INT4 runs on [QEngine](https://github.com/bpx03
 | Single-request decode, median of 16 prompts | 286.6 tok/s, previously 189.4 on Seppia 0.8.3 |
 | New source prefill at 63K | 3,198 tok/s |
 | Five OpenCode 2.7.0 agents, including setup and grading | 317 tok/s combined, 32.3 min for ten tasks |
-| DeepSWE v1.1, matched subset | 7/10 patches passed, 6 unattended |
+| DeepSWE v1.1, full 113-task run with OpenCode 2.7.0 | 67/113 original, 60/113 corrected grader |
 | Same tasks with QEngine and OpenCode 1.19.6 | 4/10 passed, 338 tok/s in 19.5 min |
 | Context and concurrency | 262,144 tokens per conversation, eight engine slots, six gateway requests |
 | GPU energy per task | 14.9 Wh, about $0.0022 at $0.15/kWh |
 
-One background SQLite experiment needed to be stopped after the agent committed its patch. The graded patch was unchanged. The earlier 113-task Seppia benchmark remains in the [historical results](docs/muse-glimmer.md#previous-seppia-setup).
+The full-run paired comparison and two separately recorded retries are documented in the [benchmark write-up](docs/muse-glimmer.md#full-deepswe-v11-run-with-opencode-270). The paired difference is inconclusive on 113 tasks.
 
 The sections below explain the basics. Their examples come from the earlier Qwen and Gemma setups, whose [units](systemd/) and [scripts](scripts/) are still here.
 

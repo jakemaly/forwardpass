@@ -71,6 +71,20 @@ python3 cold.py /path/to/pier > new-cold.jsonl
 
 For the agent test, use a fresh directory with the harness files and Docker. Check out [DeepSWE](https://github.com/datacurve-ai/deep-swe/tree/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea) as `tasks-repo`, install the pinned Pier checkout in `venv` and pull the images in column five of `tasks.tsv`. Compile `cc -O2 -static relay.c -o tools/relay` after creating `tools`. Place the Linux x64 binary from [OpenCode 2.7.0](https://github.com/anomalyco/opencode/releases/tag/v2.7.0) at `tools/opencode`. The release tarball SHA-256 was `da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60`. Run `bash run.sh` once. The harness runs five isolated workers with network access disabled and a local relay for inference. It appends to `requests.jsonl` and `results.jsonl`. The reported run used the existing local installs. A clean installation has not been tested.
 
+### Full DeepSWE v1.1 run with OpenCode 2.7.0
+
+All 113 tasks ran once with the original task bundles and graders. The task checksums match the December Seppia run. Both configurations used the same Muse weights and `xhigh` effort. The Seppia run used OpenCode 1.19.6 directly; this run used OpenCode 2.7.0 through the six-request local gateway. Results and per-task paired outcomes are in [`full113-paired.json`](../muse/qengine/full113-paired.json). The two first-attempt Web Search permission errors were rerun separately after removing unavailable interactive tools. Retry results are recorded separately and do not replace first attempts in the score.
+
+| Measure | Seppia + OpenCode 1.19.6 | QEngine + OpenCode 2.7.0 |
+|---|---:|---:|
+| Original grader passes | 60/113 (53.1%) | 67/113 (59.3%) |
+| Corrected grader passes | 54/113 (47.8%) | 60/113 (53.1%) |
+| Matched wins / losses, original | — | 24 / 17, exact paired p=0.349 |
+| Matched wins / losses, corrected | — | 21 / 15, exact paired p=0.405 |
+| Median / mean agent minutes | 13.9 / 17.4 | 14.7 / 21.0 |
+
+The paired score differences are inconclusive. Two OpenCode workers hit their three-hour limit without patches. Two others stopped on Web Search permission requests and their first attempts scored zero. Separate retries passed both graders, bringing the retry-inclusive original score to 68/113 and corrected score to 62/113. The gateway returned 207 HTTP 429 responses across the run. Requests retried successfully. The GPU averaged approximately 276 W during recorded samples. See [`full113-gpu.csv`](../muse/qengine/full113-gpu.csv), [`full113-results.jsonl`](../muse/qengine/full113-results.jsonl), and [`full113-retries.jsonl`](../muse/qengine/full113-retries.jsonl).
+
 ## Previous Seppia setup
 
 ## Setup
